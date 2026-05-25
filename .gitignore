@@ -1,0 +1,51 @@
+# ── Backend (PHP) ─────────────────────────────────────────────
+backend/.env
+backend/vendor/
+backend/storage/backups/
+backend/storage/cache/
+backend/storage/uploads/
+backend/assets/uploads/
+backend/.phpunit.result.cache
+backend/database/dumps/
+backend/database/imports/
+
+# Zip / archives
+*.zip
+*.tar.gz
+*.rar
+
+# ── Flutter ───────────────────────────────────────────────────
+# dart-define secrets — chỉ commit file .example
+flutter/dart_defines/local.env
+flutter/dart_defines/production.env
+
+flutter/.dart_tool/
+flutter/.flutter-plugins-dependencies
+flutter/.pub-cache/
+flutter/.pub/
+flutter/build/
+flutter/coverage/
+flutter/android/app/debug/
+flutter/android/app/profile/
+flutter/android/app/release/
+flutter/android/.gradle/
+flutter/android/.kotlin/
+flutter/android/local.properties
+flutter/ios/.last_build_id
+flutter/ios/Pods/
+flutter/ios/Flutter/.last_build_id
+flutter/**/*.g.dart
+flutter/**/*.freezed.dart
+
+# ── IDE ───────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+
+# ── OS ────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+*.log
+*.swp

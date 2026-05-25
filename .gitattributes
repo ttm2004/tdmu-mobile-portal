@@ -1,0 +1,24 @@
+# Normalize line endings
+* text=auto
+
+# PHP, Dart, JS — LF
+*.php text eol=lf
+*.dart text eol=lf
+*.js text eol=lf
+*.ts text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.md text eol=lf
+*.sql text eol=lf
+*.env text eol=lf
+*.env.example text eol=lf
+
+# Binary — no conversion
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.jar binary
+*.zip binary
