@@ -27,8 +27,11 @@ $allowedOrigins = [
     'http://localhost:8080',   // Vue dev
     'http://localhost',
     'http://127.0.0.1',
+    'http://127.0.0.1:3000',
+    'http://127.0.0.1:8080',
 ];
-if (in_array($origin, $allowedOrigins) || str_contains($origin, 'localhost')) {
+// Chỉ dùng exact match — tránh bypass bằng subdomain như evil-localhost.com
+if (in_array($origin, $allowedOrigins, true)) {
     header("Access-Control-Allow-Origin: $origin");
     header('Access-Control-Allow-Credentials: true');
 }

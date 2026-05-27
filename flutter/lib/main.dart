@@ -2,20 +2,21 @@ import 'package:flutter/material.dart';
 
 import 'config/app_theme.dart';
 import 'screens/login_screen.dart';
+import 'screens/splash_screen.dart';
 import 'services/api_client.dart';
 
 void main() {
-  runApp(const backendApp());
+  runApp(const TdmuApp());
 }
 
-class backendApp extends StatefulWidget {
-  const backendApp({super.key});
+class TdmuApp extends StatefulWidget {
+  const TdmuApp({super.key});
 
   @override
-  State<backendApp> createState() => _backendAppState();
+  State<TdmuApp> createState() => _TdmuAppState();
 }
 
-class _backendAppState extends State<backendApp> {
+class _TdmuAppState extends State<TdmuApp> {
   late final ApiClient _apiClient;
 
   @override
@@ -34,9 +35,10 @@ class _backendAppState extends State<backendApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: 'Quản lý đào tạo',
+      title: 'TDMU Academic',
       theme: AppTheme.light,
-      home: LoginScreen(apiClient: _apiClient),
+      // SplashScreen kiểm tra token đã lưu → tự động đăng nhập nếu còn hợp lệ
+      home: SplashScreen(apiClient: _apiClient),
     );
   }
 }

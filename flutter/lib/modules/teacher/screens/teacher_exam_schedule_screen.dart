@@ -10,15 +10,27 @@ class TeacherExamScheduleScreen extends StatefulWidget {
   State<TeacherExamScheduleScreen> createState() => _TeacherExamScheduleScreenState();
 }
 
-class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
-  List<Map<String, dynamic>> _exams = [];
+class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen>
+    with SingleTickerProviderStateMixin {
+
+  // Tab 0: Lịch coi thi (my-teacher endpoint)
+  List<Map<String, dynamic>> _proctorExams = [];
+  // Tab 1: Lịch thi các lớp mình dạy (teacher_id endpoint)
+  List<Map<String, dynamic>> _classExams = [];
+
   bool _loading = true;
   String? _error;
 
-  Map<String, List<Map<String, dynamic>>> _bySemester = {};
-  List<String> _semesterOrder = [];
-  String? _selectedSemKey;
+  Map<String, List<Map<String, dynamic>>> _proctorBySem = {};
+  List<String> _proctorSemOrder = [];
+  String? _proctorSelectedSem;
+
+  Map<String, List<Map<String, dynamic>>> _classBySem = {};
+  List<String> _classSemOrder = [];
+  String? _classSelectedSem;
+
   bool _tableView = false;
+  late final TabController _tabController;
 
   static const _dayNames = {
     1: 'Chủ nhật', 2: 'Thứ 2', 3: 'Thứ 3', 4: 'Thứ 4',
@@ -28,31 +40,57 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
   @override
   void initState() {
     super.initState();
+    _tabController = TabController(length: 2, vsync: this);
     _load();
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    super.dispose();
   }
 
   Future<void> _load() async {
     setState(() { _loading = true; _error = null; });
     try {
-      // Dùng endpoint my-teacher: lấy lịch thi các lớp giảng viên phụ trách
-      final rows = await widget.apiClient.myTeacherExamSchedules();
-      final exams = rows.cast<Map<String, dynamic>>();
+      // Gọi song song cả 2 endpoint
+      final results = await Future.wait([
+        widget.apiClient.myTeacherExamSchedules(),  // lịch coi thi
+        widget.apiClient.teacherExamSchedules(),     // lịch thi lớp mình dạy
+      ]);
 
-      final bySem = <String, List<Map<String, dynamic>>>{};
-      final semOrder = <String>[];
-      for (final e in exams) {
-        final key = '${e['semester_name'] ?? ''} ${e['school_year'] ?? ''}'.trim();
-        if (!bySem.containsKey(key)) semOrder.add(key);
-        bySem.putIfAbsent(key, () => []).add(e);
-      }
+      final proctorExams = results[0].cast<Map<String, dynamic>>();
+      final classExams   = results[1].cast<Map<String, dynamic>>();
 
       if (mounted) {
+        // Group proctor exams
+        final pb = <String, List<Map<String, dynamic>>>{};
+        final po = <String>[];
+        for (final e in proctorExams) {
+          final k = '${e['semester_name'] ?? ''} ${e['school_year'] ?? ''}'.trim();
+          if (!pb.containsKey(k)) po.add(k);
+          pb.putIfAbsent(k, () => []).add(e);
+        }
+
+        // Group class exams
+        final cb = <String, List<Map<String, dynamic>>>{};
+        final co = <String>[];
+        for (final e in classExams) {
+          final k = '${e['semester_name'] ?? ''} ${e['school_year'] ?? ''}'.trim();
+          if (!cb.containsKey(k)) co.add(k);
+          cb.putIfAbsent(k, () => []).add(e);
+        }
+
         setState(() {
-          _exams = exams;
-          _bySemester = bySem;
-          _semesterOrder = semOrder;
-          _selectedSemKey = semOrder.isNotEmpty ? semOrder.first : null;
-          _loading = false;
+          _proctorExams       = proctorExams;
+          _classExams         = classExams;
+          _proctorBySem       = pb;
+          _proctorSemOrder    = po;
+          _proctorSelectedSem = po.isNotEmpty ? po.first : null;
+          _classBySem         = cb;
+          _classSemOrder      = co;
+          _classSelectedSem   = co.isNotEmpty ? co.first : null;
+          _loading            = false;
         });
       }
     } catch (e) {
@@ -73,18 +111,58 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
           ),
           IconButton(icon: const Icon(Icons.refresh), onPressed: _load),
         ],
+        bottom: TabBar(
+          controller: _tabController,
+          tabs: [
+            Tab(
+              icon: const Icon(Icons.assignment_ind_rounded, size: 18),
+              text: 'Coi thi (${_proctorExams.length})',
+            ),
+            Tab(
+              icon: const Icon(Icons.class_rounded, size: 18),
+              text: 'Lớp phụ trách (${_classExams.length})',
+            ),
+          ],
+        ),
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
               ? Center(child: Text(_error!))
-              : _buildBody(),
+              : TabBarView(
+                  controller: _tabController,
+                  children: [
+                    _buildExamList(
+                      bySem: _proctorBySem,
+                      semOrder: _proctorSemOrder,
+                      selectedSem: _proctorSelectedSem,
+                      onSemChanged: (k) => setState(() => _proctorSelectedSem = k),
+                      emptyText: 'Chưa có lịch coi thi nào.',
+                      showStudentCount: true,
+                    ),
+                    _buildExamList(
+                      bySem: _classBySem,
+                      semOrder: _classSemOrder,
+                      selectedSem: _classSelectedSem,
+                      onSemChanged: (k) => setState(() => _classSelectedSem = k),
+                      emptyText: 'Chưa có lịch thi nào cho các lớp bạn phụ trách.',
+                      showStudentCount: false,
+                    ),
+                  ],
+                ),
     );
   }
 
-  Widget _buildBody() {
-    final semKeys = _semesterOrder.isNotEmpty ? _semesterOrder : _bySemester.keys.toList();
-    final currentExams = _selectedSemKey != null ? (_bySemester[_selectedSemKey] ?? []) : <Map<String, dynamic>>[];
+  Widget _buildExamList({
+    required Map<String, List<Map<String, dynamic>>> bySem,
+    required List<String> semOrder,
+    required String? selectedSem,
+    required ValueChanged<String> onSemChanged,
+    required String emptyText,
+    required bool showStudentCount,
+  }) {
+    final semKeys = semOrder.isNotEmpty ? semOrder : bySem.keys.toList();
+    final currentExams = selectedSem != null ? (bySem[selectedSem] ?? []) : <Map<String, dynamic>>[];
 
     final now = DateTime.now();
     int upcoming = 0, today = 0, done = 0;
@@ -102,7 +180,7 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
 
     return Column(
       children: [
-        // Chọn học kỳ dạng chip (giống PHP)
+        // Chọn học kỳ
         if (semKeys.isNotEmpty)
           Container(
             color: Colors.white,
@@ -114,11 +192,11 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
                   padding: const EdgeInsets.only(right: 8),
                   child: ChoiceChip(
                     label: Text(k, style: const TextStyle(fontSize: 12)),
-                    selected: _selectedSemKey == k,
-                    onSelected: (_) => setState(() => _selectedSemKey = k),
+                    selected: selectedSem == k,
+                    onSelected: (_) => onSemChanged(k),
                     selectedColor: const Color(0xFF2E7D32),
                     labelStyle: TextStyle(
-                      color: _selectedSemKey == k ? Colors.white : Colors.grey.shade700,
+                      color: selectedSem == k ? Colors.white : Colors.grey.shade700,
                       fontWeight: FontWeight.w500,
                     ),
                   ),
@@ -127,6 +205,7 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
             ),
           ),
 
+        // Stat cards
         if (currentExams.isNotEmpty)
           Container(
             padding: const EdgeInsets.fromLTRB(16, 10, 16, 10),
@@ -142,6 +221,7 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
             ),
           ),
 
+        // Danh sách
         Expanded(
           child: currentExams.isEmpty
               ? Center(
@@ -150,25 +230,29 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
                     children: [
                       Icon(Icons.event_busy_rounded, size: 56, color: Colors.grey.shade300),
                       const SizedBox(height: 12),
-                      Text('Chưa có lịch thi nào cho các lớp của bạn.',
-                        style: TextStyle(color: Colors.grey.shade500)),
+                      Text(emptyText, style: TextStyle(color: Colors.grey.shade500),
+                        textAlign: TextAlign.center),
                     ],
                   ),
                 )
               : _tableView
-                  ? _buildTableView(currentExams)
+                  ? _buildTableView(currentExams, showStudentCount: showStudentCount)
                   : ListView.separated(
                       padding: const EdgeInsets.all(12),
                       itemCount: currentExams.length,
                       separatorBuilder: (_, __) => const SizedBox(height: 8),
-                      itemBuilder: (context, i) => _ExamCard(exam: currentExams[i], dayNames: _dayNames),
+                      itemBuilder: (context, i) => _ExamCard(
+                        exam: currentExams[i],
+                        dayNames: _dayNames,
+                        showStudentCount: showStudentCount,
+                      ),
                     ),
         ),
       ],
     );
   }
 
-  Widget _buildTableView(List<Map<String, dynamic>> exams) {
+  Widget _buildTableView(List<Map<String, dynamic>> exams, {required bool showStudentCount}) {
     return SingleChildScrollView(
       padding: const EdgeInsets.all(12),
       child: SingleChildScrollView(
@@ -176,17 +260,18 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
         child: DataTable(
           headingRowColor: WidgetStateProperty.all(const Color(0xFF2E7D32).withOpacity(0.08)),
           columnSpacing: 14,
-          columns: const [
-            DataColumn(label: Text('#', style: TextStyle(fontWeight: FontWeight.bold))),
-            DataColumn(label: Text('Môn học / Lớp HP', style: TextStyle(fontWeight: FontWeight.bold))),
-            DataColumn(label: Text('Ngày thi', style: TextStyle(fontWeight: FontWeight.bold))),
-            DataColumn(label: Text('Giờ thi', style: TextStyle(fontWeight: FontWeight.bold))),
-            DataColumn(label: Text('Phòng', style: TextStyle(fontWeight: FontWeight.bold))),
-            DataColumn(label: Text('Hình thức', style: TextStyle(fontWeight: FontWeight.bold))),
-            DataColumn(label: Text('Sĩ số', style: TextStyle(fontWeight: FontWeight.bold))),
+          columns: [
+            const DataColumn(label: Text('#', style: TextStyle(fontWeight: FontWeight.bold))),
+            const DataColumn(label: Text('Môn học / Lớp HP', style: TextStyle(fontWeight: FontWeight.bold))),
+            const DataColumn(label: Text('Ngày thi', style: TextStyle(fontWeight: FontWeight.bold))),
+            const DataColumn(label: Text('Giờ thi', style: TextStyle(fontWeight: FontWeight.bold))),
+            const DataColumn(label: Text('Phòng', style: TextStyle(fontWeight: FontWeight.bold))),
+            const DataColumn(label: Text('Hình thức', style: TextStyle(fontWeight: FontWeight.bold))),
+            if (showStudentCount)
+              const DataColumn(label: Text('Sĩ số', style: TextStyle(fontWeight: FontWeight.bold))),
           ],
           rows: exams.asMap().entries.map((e) {
-            final idx = e.key;
+            final idx  = e.key;
             final exam = e.value;
             final examDate = DateTime.tryParse('${exam['exam_date'] ?? ''}');
             final now = DateTime.now();
@@ -194,12 +279,12 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
                 examDate.year == now.year && examDate.month == now.month && examDate.day == now.day;
             final isPast = examDate != null && examDate.isBefore(DateTime(now.year, now.month, now.day));
             final startTime = '${exam['start_time'] ?? ''}';
-            final endTime = '${exam['end_time'] ?? ''}';
+            final endTime   = '${exam['end_time'] ?? ''}';
             final timeStr = startTime.length >= 5
                 ? '${startTime.substring(0, 5)}–${endTime.length >= 5 ? endTime.substring(0, 5) : endTime}'
                 : '--';
-            final current = exam['current_students'] ?? exam['student_count'] ?? 0;
-            final max = exam['max_students'] ?? 0;
+            final current  = exam['current_students'] ?? exam['student_count'] ?? 0;
+            final max      = exam['max_students'] ?? 0;
             final dayLabel = examDate != null
                 ? (_dayNames[examDate.weekday == 7 ? 1 : examDate.weekday + 1] ?? '')
                 : '';
@@ -207,7 +292,7 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
             return DataRow(
               color: WidgetStateProperty.resolveWith((_) {
                 if (isToday) return Colors.orange.shade50;
-                if (isPast) return Colors.grey.shade50;
+                if (isPast)  return Colors.grey.shade50;
                 return null;
               }),
               cells: [
@@ -237,7 +322,8 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
                 DataCell(Text('${exam['room'] ?? '--'}',
                   style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Color(0xFF2E7D32)))),
                 DataCell(Text('${exam['exam_form'] ?? '--'}', style: const TextStyle(fontSize: 12))),
-                DataCell(Text('$current/$max', style: const TextStyle(fontSize: 12))),
+                if (showStudentCount)
+                  DataCell(Text('$current/$max', style: const TextStyle(fontSize: 12))),
               ],
             );
           }).toList(),
@@ -246,6 +332,8 @@ class _TeacherExamScheduleScreenState extends State<TeacherExamScheduleScreen> {
     );
   }
 }
+
+// ── Widgets ───────────────────────────────────────────────────────────────────
 
 class _StatCard extends StatelessWidget {
   const _StatCard({required this.label, required this.value, required this.color});
@@ -271,9 +359,14 @@ class _StatCard extends StatelessWidget {
 }
 
 class _ExamCard extends StatelessWidget {
-  const _ExamCard({required this.exam, required this.dayNames});
+  const _ExamCard({
+    required this.exam,
+    required this.dayNames,
+    required this.showStudentCount,
+  });
   final Map<String, dynamic> exam;
   final Map<int, String> dayNames;
+  final bool showStudentCount;
 
   @override
   Widget build(BuildContext context) {
@@ -287,15 +380,15 @@ class _ExamCard extends StatelessWidget {
         : null;
 
     final Color borderColor = isToday ? Colors.orange : (isPast ? Colors.grey : const Color(0xFF2E7D32));
-    final Color bgColor = isToday ? Colors.orange.shade50 : (isPast ? Colors.grey.shade50 : Colors.green.shade50);
+    final Color bgColor     = isToday ? Colors.orange.shade50 : (isPast ? Colors.grey.shade50 : Colors.green.shade50);
 
     final startTime = '${exam['start_time'] ?? ''}';
-    final endTime = '${exam['end_time'] ?? ''}';
+    final endTime   = '${exam['end_time'] ?? ''}';
     final timeStr = startTime.length >= 5
         ? '${startTime.substring(0, 5)} – ${endTime.substring(0, endTime.length >= 5 ? 5 : endTime.length)}'
         : '--';
-    final current = exam['current_students'] ?? exam['student_count'] ?? 0;
-    final max = exam['max_students'] ?? 0;
+    final current  = exam['current_students'] ?? exam['student_count'] ?? 0;
+    final max      = exam['max_students'] ?? 0;
     final dayLabel = examDate != null
         ? (dayNames[examDate.weekday == 7 ? 1 : examDate.weekday + 1] ?? '')
         : '';
@@ -341,7 +434,8 @@ class _ExamCard extends StatelessWidget {
               _InfoChip(Icons.room, '${exam['room'] ?? '--'}'),
               if ('${exam['exam_form'] ?? ''}'.isNotEmpty)
                 _InfoChip(Icons.description, '${exam['exam_form']}'),
-              if (max != 0) _InfoChip(Icons.people, '$current/$max SV'),
+              if (showStudentCount && max != 0)
+                _InfoChip(Icons.people, '$current/$max SV'),
             ],
           ),
           if ('${exam['note'] ?? ''}'.isNotEmpty)

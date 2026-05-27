@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../config/api_config.dart';
 import '../models/app_user.dart';
@@ -20,6 +21,53 @@ class ApiClient {
   final http.Client _client;
   String? _token;   // JWT token
   String? _cookie;  // fallback session cookie (không dùng khi có JWT)
+
+  static const _kTokenKey = 'tdmu_jwt_token';
+  static const _kUserKey  = 'tdmu_user_json';
+
+  // ── Token persistence ────────────────────────────────────────────────────
+
+  /// Lưu token + user vào SharedPreferences (gọi sau login thành công)
+  Future<void> _persistSession(String token, AppUser user) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kTokenKey, token);
+    await prefs.setString(_kUserKey, jsonEncode({
+      'id': user.id,
+      'username': user.username,
+      'full_name': user.fullName,
+      'role': user.role,
+      'email': user.email,
+      'phone': user.phone,
+      'avatar': user.avatar,
+    }));
+  }
+
+  /// Xóa token + user khỏi SharedPreferences (gọi khi logout)
+  Future<void> _clearSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_kTokenKey);
+    await prefs.remove(_kUserKey);
+  }
+
+  /// Khôi phục session từ SharedPreferences.
+  /// Trả về AppUser nếu token còn hợp lệ, null nếu hết hạn hoặc chưa đăng nhập.
+  Future<AppUser?> restoreSession() async {
+    final prefs = await SharedPreferences.getInstance();
+    final savedToken = prefs.getString(_kTokenKey);
+    if (savedToken == null || savedToken.isEmpty) return null;
+
+    _token = savedToken;
+    try {
+      // Xác minh token còn hợp lệ với server
+      final user = await me();
+      return user;
+    } catch (_) {
+      // Token hết hạn hoặc server lỗi → xóa session
+      _token = null;
+      await _clearSession();
+      return null;
+    }
+  }
 
   Future<AppUser> login({
     required String username,
@@ -41,7 +89,10 @@ class ApiClient {
       throw const ApiException('Máy chủ trả về dữ liệu đăng nhập không hợp lệ.');
     }
 
-    return AppUser.fromJson(userJson);
+    final user = AppUser.fromJson(userJson);
+    // Persist session để auto-login lần sau
+    if (_token != null) await _persistSession(_token!, user);
+    return user;
   }
 
   Future<AppUser> me() async {
@@ -257,7 +308,8 @@ class ApiClient {
   }
 
   Future<void> registerCourseSection(int sectionId) async {
-    final student = await studentMe();
+    // Dùng cache để tránh round-trip thừa — studentMe() đã được gọi trước đó
+    final student = await studentMeCached();
     final studentId = int.tryParse('${student['id']}') ?? 0;
     if (studentId == 0) {
       throw const ApiException('Không xác định được sinh viên hiện tại.');
@@ -393,10 +445,15 @@ class ApiClient {
   }
 
   Future<void> logout() async {
-    await _post('/auth/logout', {});
+    try {
+      await _post('/auth/logout', {});
+    } catch (_) {
+      // Bỏ qua lỗi server khi logout — vẫn xóa session local
+    }
     _token = null;
     _cookie = null;
     clearStudentCache();
+    await _clearSession();
   }
 
   Future<Map<String, dynamic>> _get(String path) async {

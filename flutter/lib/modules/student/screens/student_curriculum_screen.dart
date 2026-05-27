@@ -51,17 +51,31 @@ class _StudentCurriculumScreenState extends State<StudentCurriculumScreen> {
     final subjects = (_data?['subjects'] as List? ?? []).cast<Map<String, dynamic>>();
     final progress = (_data?['progress'] as List? ?? []).cast<Map<String, dynamic>>();
 
-    // Build progress map: subject_id → {total_score, letter_grade, registration_status}
+    // Dedup subjects theo id (phòng khi API trả về trùng)
+    final seen = <int>{};
+    final uniqueSubjects = subjects.where((s) {
+      final id = int.tryParse('${s['id'] ?? 0}') ?? 0;
+      return id > 0 && seen.add(id);
+    }).toList();
+
+    // Build progress map: subject_id → điểm tốt nhất
     final progressMap = <int, Map<String, dynamic>>{};
     for (final p in progress) {
       final id = int.tryParse('${p['subject_id'] ?? 0}') ?? 0;
-      if (id > 0) progressMap[id] = p;
+      if (id <= 0) continue;
+      if (!progressMap.containsKey(id)) {
+        progressMap[id] = p;
+      } else {
+        final existing = double.tryParse('${progressMap[id]!['total_score'] ?? ''}') ?? -1;
+        final incoming = double.tryParse('${p['total_score'] ?? ''}') ?? -1;
+        if (incoming > existing) progressMap[id] = p;
+      }
     }
 
     // Tính tiến độ
     final totalCredits = int.tryParse('${student['total_credits'] ?? 120}') ?? 120;
     int completedCredits = 0;
-    for (final s in subjects) {
+    for (final s in uniqueSubjects) {
       final id = int.tryParse('${s['id'] ?? 0}') ?? 0;
       final p = progressMap[id];
       if (p != null) {
@@ -75,7 +89,7 @@ class _StudentCurriculumScreenState extends State<StudentCurriculumScreen> {
 
     // Nhóm theo học kỳ
     final bySemester = <String, List<Map<String, dynamic>>>{};
-    for (final s in subjects) {
+    for (final s in uniqueSubjects) {
       final yearLabel = '${s['year_label'] ?? ''}';
       final semLabel = '${s['semester_label'] ?? 'Học kỳ ${s['semester_order'] ?? ''}'}';
       final key = yearLabel.isNotEmpty ? '$yearLabel | $semLabel' : semLabel;

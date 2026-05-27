@@ -31,10 +31,12 @@ dependencies:
   flutter:
     sdk: flutter
 
+  shared_preferences: ^2.3.2
   http: ^1.2.2
   cupertino_icons: ^1.0.8
   image_picker: ^1.1.2
   url_launcher: ^6.3.1
+  add_2_calendar: ^3.0.1
 
 dev_dependencies:
   flutter_test:

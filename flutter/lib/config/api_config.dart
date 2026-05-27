@@ -7,5 +7,6 @@ class ApiConfig {
   static const String baseUrl = String.fromEnvironment(
     'API_BASE_URL',
     defaultValue: 'http://ptolomail.shop/backend/api',
+    // defaultValue: 'http://192.168.1.8:3000/backend/api',
   );
 }

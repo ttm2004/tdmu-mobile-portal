@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:add_2_calendar/add_2_calendar.dart';
 
 import '../../../services/api_client.dart';
+import '../../../services/cache_service.dart';
 
 class StudentTimetableScreen extends StatefulWidget {
   const StudentTimetableScreen({super.key, required this.apiClient});
@@ -14,6 +16,8 @@ class _StudentTimetableScreenState extends State<StudentTimetableScreen> {
   List<Map<String, dynamic>> _subjects = [];
   bool _loading = true;
   String? _error;
+  bool _fromCache = false;
+  String? _cacheLabel;
 
   List<_SemInfo> _semesters = [];
   _SemInfo? _selectedSem;
@@ -39,7 +43,7 @@ class _StudentTimetableScreenState extends State<StudentTimetableScreen> {
   }
 
   Future<void> _load() async {
-    setState(() { _loading = true; _error = null; });
+    setState(() { _loading = true; _error = null; _fromCache = false; });
     try {
       final rows = await widget.apiClient.mySubjects();
       final subjects = rows
@@ -50,29 +54,44 @@ class _StudentTimetableScreenState extends State<StudentTimetableScreen> {
           })
           .toList();
 
-      // Build semester list
-      final semMap = <int, _SemInfo>{};
-      for (final s in subjects) {
-        final semId = int.tryParse('${s['semester_id'] ?? 0}') ?? 0;
-        if (semId == 0 || semMap.containsKey(semId)) continue;
-        semMap[semId] = _SemInfo(
-          id: semId,
-          label: '${s['semester_name'] ?? ''} - ${s['school_year'] ?? ''}',
-          semStart: '${s['sem_start'] ?? ''}',
-          semEnd: '${s['sem_end'] ?? ''}',
-        );
-      }
+      // Lưu cache
+      await CacheService.instance.set(CacheService.keyTimetable, subjects);
 
-      if (mounted) {
-        setState(() {
-          _subjects = subjects;
-          _semesters = semMap.values.toList();
-          _loading = false;
-        });
-        if (_semesters.isNotEmpty) _selectSem(_semesters.first);
-      }
+      _applySubjects(subjects, fromCache: false);
     } catch (e) {
-      if (mounted) setState(() { _error = e.toString(); _loading = false; });
+      // Thử load từ cache khi mất mạng
+      final cached = await CacheService.instance.get<List<dynamic>>(
+          CacheService.keyTimetable, CacheService.ttlTimetable);
+      if (cached != null) {
+        final subjects = cached.data.cast<Map<String, dynamic>>();
+        _applySubjects(subjects, fromCache: true, cacheLabel: cached.cachedAtLabel);
+      } else {
+        if (mounted) setState(() { _error = e.toString(); _loading = false; });
+      }
+    }
+  }
+
+  void _applySubjects(List<Map<String, dynamic>> subjects, {bool fromCache = false, String? cacheLabel}) {
+    final semMap = <int, _SemInfo>{};
+    for (final s in subjects) {
+      final semId = int.tryParse('${s['semester_id'] ?? 0}') ?? 0;
+      if (semId == 0 || semMap.containsKey(semId)) continue;
+      semMap[semId] = _SemInfo(
+        id: semId,
+        label: '${s['semester_name'] ?? ''} - ${s['school_year'] ?? ''}',
+        semStart: '${s['sem_start'] ?? ''}',
+        semEnd: '${s['sem_end'] ?? ''}',
+      );
+    }
+    if (mounted) {
+      setState(() {
+        _subjects = subjects;
+        _semesters = semMap.values.toList();
+        _loading = false;
+        _fromCache = fromCache;
+        _cacheLabel = cacheLabel;
+      });
+      if (_semesters.isNotEmpty) _selectSem(_semesters.first);
     }
   }
 
@@ -152,18 +171,151 @@ class _StudentTimetableScreenState extends State<StudentTimetableScreen> {
 
   String _fmtDate(DateTime d) => '${d.day}/${d.month}/${d.year}';
 
+  /// Xuất toàn bộ lịch học tuần hiện tại ra Calendar điện thoại
+  Future<void> _exportWeekToCalendar() async {
+    final weekSubs = _weekSubjects;
+    final ws = _weekStart;
+
+    // Lọc môn có day_sessions hợp lệ
+    final events = <Map<String, dynamic>>[];
+    for (final sub in weekSubs) {
+      final ds = _parseDaySessions('${sub['day_sessions'] ?? ''}');
+      for (final entry in ds.entries) {
+        final phpDay = entry.key;
+        final session = entry.value;
+        // Tính ngày thực tế trong tuần (phpDay 2=T2...7=T7, 8=CN)
+        final dayOffset = phpDay == 8 ? 6 : phpDay - 2;
+        final date = ws.add(Duration(days: dayOffset));
+        events.add({...sub, '_date': date, '_session': session});
+      }
+    }
+
+    if (events.isEmpty) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Không có lịch học trong tuần này để xuất.'),
+        behavior: SnackBarBehavior.floating,
+      ));
+      return;
+    }
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(children: [
+          Icon(Icons.calendar_month_rounded, color: Color(0xFF1565C0)),
+          SizedBox(width: 8),
+          Text('Xuất lịch học'),
+        ]),
+        content: Text(
+          'Xuất ${events.length} buổi học tuần ${_currentWeek + 1} '
+          '(${_fmtDate(ws)} – ${_fmtDate(ws.add(const Duration(days: 6)))}) '
+          'vào ứng dụng Lịch trên điện thoại?',
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Hủy')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Xuất tất cả'),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+
+    int count = 0;
+    for (final e in events) {
+      final date = e['_date'] as DateTime;
+      final session = e['_session'] as String;
+      final subjectName = '${e['subject_name'] ?? 'Môn học'}';
+      final room = '${e['room'] ?? ''}';
+      final teacher = '${e['teacher_name'] ?? ''}';
+
+      // Giờ bắt đầu theo ca
+      final startHour = switch (session) {
+        'chieu' => 12,
+        'toi'   => 17,
+        _       => 7,   // sang
+      };
+      final start = DateTime(date.year, date.month, date.day, startHour, 0);
+      final end = start.add(const Duration(hours: 5)); // 5 tiết ≈ ~2.5h, làm tròn 5h cho dễ nhìn
+
+      final event = Event(
+        title: subjectName,
+        description: 'Môn: $subjectName\nPhòng: $room\nGV: $teacher',
+        location: room,
+        startDate: start,
+        endDate: end,
+        allDay: false,
+      );
+
+      Add2Calendar.addEvent2Cal(event);
+      count++;
+      await Future.delayed(const Duration(milliseconds: 300));
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Row(children: [
+          const Icon(Icons.check_circle_rounded, color: Colors.white, size: 18),
+          const SizedBox(width: 8),
+          Text('Đã xuất $count buổi học vào Calendar'),
+        ]),
+        backgroundColor: Colors.green.shade700,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Thời khóa biểu'),
-        actions: [IconButton(icon: const Icon(Icons.refresh), onPressed: _load)],
+        actions: [
+          if (_weekSubjects.isNotEmpty)
+            IconButton(
+              icon: const Icon(Icons.calendar_month_rounded),
+              tooltip: 'Xuất tuần này ra lịch',
+              onPressed: _exportWeekToCalendar,
+            ),
+          IconButton(icon: const Icon(Icons.refresh), onPressed: _load),
+        ],
       ),
       body: _loading
           ? const Center(child: CircularProgressIndicator())
           : _error != null
               ? Center(child: Text(_error!))
-              : _buildBody(),
+              : Column(
+                  children: [
+                    // Banner cache
+                    if (_fromCache)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                        color: Colors.orange.shade50,
+                        child: Row(children: [
+                          Icon(Icons.offline_bolt_rounded, size: 16, color: Colors.orange.shade700),
+                          const SizedBox(width: 8),
+                          Expanded(child: Text(
+                            'Đang xem dữ liệu offline (cập nhật $_cacheLabel). Kết nối mạng để làm mới.',
+                            style: TextStyle(fontSize: 11, color: Colors.orange.shade800),
+                          )),
+                          TextButton(
+                            onPressed: _load,
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: Size.zero,
+                              foregroundColor: Colors.orange.shade700,
+                            ),
+                            child: const Text('Làm mới', style: TextStyle(fontSize: 11)),
+                          ),
+                        ]),
+                      ),
+                    Expanded(child: _buildBody()),
+                  ],
+                ),
     );
   }
 

@@ -10,30 +10,45 @@ class StudentRegisterSubjectScreen extends StatefulWidget {
   State<StudentRegisterSubjectScreen> createState() => _StudentRegisterSubjectScreenState();
 }
 
-class _StudentRegisterSubjectScreenState extends State<StudentRegisterSubjectScreen> {
+class _StudentRegisterSubjectScreenState extends State<StudentRegisterSubjectScreen>
+    with SingleTickerProviderStateMixin {
   List<Map<String, dynamic>> _sections = [];
-  List<Map<String, dynamic>> _registeredSections = []; // đã đăng ký trong HK
+  List<Map<String, dynamic>> _registeredSections = [];
   int _totalCredits = 0;
   double _totalFee = 0;
   bool _loading = true;
   String? _error;
   String _search = '';
-  String _filter = 'all'; // all | conflict | available | registered
+  // Filters: 'my_class' | 'general' | 'not_studied' | 'retake' | 'all'
+  String _filter = 'my_class';
+  Set<int> _mySubjectIds = {}; // subject_id đã đăng ký HK này
 
-  // Trạng thái nghiệp vụ
+  // Gợi ý CTĐT
+  List<Map<String, dynamic>> _suggestions = [];
+  bool _loadingSuggestions = false;
+
   Map<String, dynamic>? _regStatus;
   bool _loadingStatus = true;
+
+  late final TabController _tabController;
 
   @override
   void initState() {
     super.initState();
+    _tabController = TabController(length: 2, vsync: this);
     _loadAll();
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    super.dispose();
   }
 
   Future<void> _loadAll() async {
     setState(() { _loading = true; _loadingStatus = true; _error = null; });
-    // Gọi song song: danh sách lớp + trạng thái đăng ký
     await Future.wait([_loadSections(), _loadStatus()]);
+    _buildSuggestions(); // Tính gợi ý sau khi có dữ liệu
   }
 
   Future<void> _loadSections() async {
@@ -46,6 +61,10 @@ class _StudentRegisterSubjectScreenState extends State<StudentRegisterSubjectScr
           _registeredSections = (result['registered'] as List? ?? []).cast<Map<String, dynamic>>();
           _totalCredits = int.tryParse('${result['total_credits'] ?? 0}') ?? 0;
           _totalFee = double.tryParse('${result['total_fee'] ?? 0}') ?? 0;
+          _mySubjectIds = ((result['my_subject_ids'] as List?) ?? [])
+              .map((e) => int.tryParse('$e') ?? 0)
+              .where((id) => id > 0)
+              .toSet();
           _loading = false;
         });
         // Cập nhật regStatus từ semester info
@@ -76,6 +95,88 @@ class _StudentRegisterSubjectScreenState extends State<StudentRegisterSubjectScr
       if (mounted) setState(() { _regStatus = status; _loadingStatus = false; });
     } catch (_) {
       if (mounted) setState(() { _loadingStatus = false; });
+    }
+  }
+
+  /// Tính gợi ý thông minh từ dữ liệu CTĐT + lớp HP hiện có.
+  /// Ưu tiên: môn trong CTĐT chưa học, không trùng lịch, còn chỗ.
+  void _buildSuggestions() {
+    if (_sections.isEmpty) return;
+    setState(() => _loadingSuggestions = true);
+
+    final registeredSubjectIds = _registeredSections
+        .map((s) => '${s['subject_id'] ?? s['subject_code'] ?? ''}')
+        .toSet();
+
+    final suggestions = <Map<String, dynamic>>[];
+
+    for (final s in _sections) {
+      final subjectId = '${s['subject_id'] ?? s['subject_code'] ?? ''}';
+      final alreadyRegistered = s['my_status'] == 'registered' || s['my_status'] == 'auto_enrolled';
+      final hasConflict = s['has_schedule_conflict'] == true;
+      final isFull = () {
+        final cur = int.tryParse('${s['current_students'] ?? 0}') ?? 0;
+        final max = int.tryParse('${s['max_students'] ?? 0}') ?? 0;
+        return max > 0 && cur >= max;
+      }();
+      final inCurriculum = s['in_curriculum'] == true || s['curriculum_semester'] != null;
+
+      if (alreadyRegistered || isFull) continue;
+
+      int score = 0;
+      final tags = <String>[];
+
+      // Trong CTĐT → ưu tiên cao nhất
+      if (inCurriculum) {
+        score += 30;
+        tags.add('📚 Theo CTĐT');
+      }
+
+      // Môn tiên quyết đã học đủ
+      final prereqMet = s['prerequisite_met'] != false;
+      if (prereqMet) {
+        score += 10;
+      } else {
+        tags.add('⚠️ Chưa học tiên quyết');
+        score -= 20;
+      }
+
+      // Không trùng lịch
+      if (!hasConflict) {
+        score += 15;
+      } else {
+        tags.add('🔴 Trùng lịch');
+        score -= 30;
+      }
+
+      // Còn nhiều chỗ (< 70% đầy)
+      final cur = int.tryParse('${s['current_students'] ?? 0}') ?? 0;
+      final max = int.tryParse('${s['max_students'] ?? 0}') ?? 0;
+      if (max > 0 && cur / max < 0.7) {
+        score += 5;
+        tags.add('✅ Còn chỗ');
+      } else if (max > 0) {
+        tags.add('🟡 Gần đầy');
+      }
+
+      // Cảnh báo tín chỉ quá tải (> 24 TC)
+      final credits = int.tryParse('${s['credits'] ?? 0}') ?? 0;
+      if (_totalCredits + credits > 24) {
+        tags.add('⚡ Quá tải TC');
+        score -= 10;
+      }
+
+      suggestions.add({...s, '_score': score, '_tags': tags});
+    }
+
+    // Sắp xếp theo score giảm dần
+    suggestions.sort((a, b) => (b['_score'] as int).compareTo(a['_score'] as int));
+
+    if (mounted) {
+      setState(() {
+        _suggestions = suggestions.take(20).toList();
+        _loadingSuggestions = false;
+      });
     }
   }
 
@@ -270,26 +371,39 @@ class _StudentRegisterSubjectScreenState extends State<StudentRegisterSubjectScr
 
   List<Map<String, dynamic>> get _filtered {
     var list = _sections;
-    // Lọc theo filter mode
+
     switch (_filter) {
+      case 'my_class':
+        // Lớp hành chính của SV (is_my_cohort = true) — mặc định
+        list = list.where((s) => s['is_my_cohort'] == true || s['is_my_cohort'] == 1).toList();
+        break;
+      case 'general':
+        // Môn chung (subject_type = general)
+        list = list.where((s) => s['is_general'] == true || s['is_general'] == 1
+            || '${s['subject_type']}' == 'general').toList();
+        break;
+      case 'not_studied':
+        // Môn trong CTĐT chưa học (chưa đăng ký, chưa qua)
+        list = list.where((s) {
+          final subjectId = int.tryParse('${s['subject_id'] ?? 0}') ?? 0;
+          final inCurr = s['in_curriculum'] == true || s['in_curriculum'] == 1;
+          final hasPassed = s['has_passed'] == true || s['has_passed'] == 1;
+          final isReg = _mySubjectIds.contains(subjectId);
+          return inCurr && !hasPassed && !isReg;
+        }).toList();
+        break;
+      case 'retake':
+        // Học lại: đã học nhưng chưa qua
+        list = list.where((s) => s['is_retake'] == true || s['is_retake'] == 1).toList();
+        break;
       case 'conflict':
         list = list.where((s) => s['has_schedule_conflict'] == true).toList();
         break;
-      case 'available':
-        final current = int.tryParse('${list.first['current_students'] ?? 0}') ?? 0;
-        list = list.where((s) {
-          final cur = int.tryParse('${s['current_students'] ?? 0}') ?? 0;
-          final max = int.tryParse('${s['max_students'] ?? 0}') ?? 0;
-          return max == 0 || cur < max;
-        }).toList();
-        break;
-      case 'registered':
-        list = list.where((s) => s['my_status'] == 'registered' || s['my_status'] == 'auto_enrolled').toList();
-        break;
+      case 'all':
       default:
         break;
     }
-    // Tìm kiếm
+
     if (_search.isEmpty) return list;
     final q = _search.toLowerCase();
     return list.where((s) =>
@@ -312,193 +426,391 @@ class _StudentRegisterSubjectScreenState extends State<StudentRegisterSubjectScr
       appBar: AppBar(
         title: const Text('Đăng ký học phần'),
         actions: [IconButton(icon: const Icon(Icons.refresh), onPressed: _loadAll)],
-      ),
-      body: Column(
-        children: [
-          // ── Banner nghiệp vụ ──────────────────────────────────────
-          if (!_loadingStatus) ...[
-            if (hasDebt)
-              _StatusBanner(
-                icon: Icons.lock_rounded, color: Colors.red,
-                title: _regStatus?['academic_status'] == 'suspended' || _regStatus?['academic_status'] == 'debt'
-                    ? 'Bị khóa đăng ký do trạng thái học vụ'
-                    : 'Bị khóa đăng ký do nợ học phí quá hạn',
-                subtitle: 'Còn nợ ${_money(_regStatus?['total_remaining'])} • ${_regStatus?['overdue_count'] ?? _regStatus?['debt_count']} hóa đơn quá hạn',
-              )
-            else if (!semesterOpen)
-              const _StatusBanner(
-                icon: Icons.event_busy_rounded, color: Colors.grey,
-                title: 'Chưa có học kỳ mở đăng ký',
-                subtitle: 'Liên hệ Phòng Đào tạo để biết thêm thông tin',
-              )
-            else if (!inWindow)
-              _StatusBanner(
-                icon: Icons.schedule_rounded, color: Colors.orange,
-                title: 'Chưa trong thời gian đăng ký',
-                subtitle: regEnd != null ? 'Hạn đăng ký: ${_fmtDate(regEnd)}' : 'Xem lịch tại Phòng Đào tạo',
-              )
-            else if (semester != null)
-              _StatusBanner(
-                icon: Icons.check_circle_rounded, color: Colors.green,
-                title: 'Đang trong thời gian đăng ký',
-                subtitle: '${semester['semester_name'] ?? ''} • Hạn: ${_fmtDate(regEnd ?? '')}',
-              ),
-          ],
-
-          // ── Search + Filter bar ───────────────────────────────────
-          Container(
-            color: Colors.white,
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
-            child: Column(
-              children: [
-                TextField(
-                  decoration: InputDecoration(
-                    hintText: 'Tìm mã môn, tên môn, mã lớp, giảng viên...',
-                    prefixIcon: const Icon(Icons.search_rounded),
-                    suffixIcon: _search.isNotEmpty
-                        ? IconButton(icon: const Icon(Icons.clear), onPressed: () => setState(() => _search = ''))
-                        : null,
-                    filled: true,
-                    fillColor: const Color(0xFFF5F7FA),
-                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                  ),
-                  onChanged: (v) => setState(() => _search = v),
-                ),
-                const SizedBox(height: 8),
-                // Filter chips (giống PHP courseFilter)
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
-                    children: [
-                      _FilterChip(label: 'Tất cả', value: 'all', current: _filter, onTap: (v) => setState(() => _filter = v)),
-                      _FilterChip(label: 'Đã đăng ký', value: 'registered', current: _filter, onTap: (v) => setState(() => _filter = v)),
-                      _FilterChip(label: 'Còn chỗ', value: 'available', current: _filter, onTap: (v) => setState(() => _filter = v)),
-                      _FilterChip(label: '⚠ Trùng lịch', value: 'conflict', current: _filter, onTap: (v) => setState(() => _filter = v), color: Colors.orange),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-
-          // Count bar
-          if (!_loading && _error == null)
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-              color: const Color(0xFFF5F7FA),
-              child: Row(
+        bottom: TabBar(
+          controller: _tabController,
+          tabs: [
+            const Tab(icon: Icon(Icons.list_alt_rounded, size: 18), text: 'Tất cả lớp HP'),
+            Tab(
+              icon: Stack(
+                clipBehavior: Clip.none,
                 children: [
-                  Text('${_filtered.length} lớp học phần',
-                    style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
-                  const Spacer(),
-                  if (_registeredSections.isNotEmpty)
-                    Text('Đã đăng ký: $_totalCredits TC • ${_money(_totalFee)}',
-                      style: TextStyle(fontSize: 12, color: Colors.green.shade700, fontWeight: FontWeight.w600)),
+                  const Icon(Icons.auto_awesome_rounded, size: 18),
+                  if (_suggestions.isNotEmpty)
+                    Positioned(
+                      right: -6, top: -4,
+                      child: Container(
+                        padding: const EdgeInsets.all(3),
+                        decoration: const BoxDecoration(color: Colors.orange, shape: BoxShape.circle),
+                        child: Text('${_suggestions.length}',
+                            style: const TextStyle(fontSize: 8, color: Colors.white, fontWeight: FontWeight.bold)),
+                      ),
+                    ),
                 ],
               ),
+              text: 'Gợi ý',
             ),
-
-          // ── Danh sách lớp có thể đăng ký ────────────────────────
-          Expanded(
-            child: _loading
-                ? const Center(child: CircularProgressIndicator())
-                : _error != null
-                    ? _ErrorView(message: _error!, onRetry: _loadAll)
-                    : _filtered.isEmpty
-                        ? Center(
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.search_off_rounded, size: 56, color: Colors.grey.shade300),
-                                const SizedBox(height: 12),
-                                Text(
-                                  _search.isEmpty ? 'Không có lớp học phần nào' : 'Không tìm thấy kết quả',
-                                  style: TextStyle(color: Colors.grey.shade500),
-                                ),
-                              ],
-                            ),
-                          )
-                        : ListView(
-                            padding: const EdgeInsets.all(12),
-                            children: [
-                              // Danh sách lớp có thể đăng ký
-                              ..._filtered.map((item) => Padding(
-                                padding: const EdgeInsets.only(bottom: 10),
-                                child: _SectionCard(
-                                  item: item,
-                                  blocked: hasDebt || !inWindow,
-                                  onRegister: () => _register(item),
-                                ),
-                              )),
-
-                              // Bảng đã đăng ký (giống PHP phần dưới)
-                              if (_registeredSections.isNotEmpty) ...[
-                                const SizedBox(height: 8),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                                  decoration: BoxDecoration(
-                                    color: Colors.green.shade700,
-                                    borderRadius: const BorderRadius.vertical(top: Radius.circular(14)),
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      const Icon(Icons.check_circle_rounded, color: Colors.white, size: 16),
-                                      const SizedBox(width: 8),
-                                      Text('Học phần đã đăng ký (${_registeredSections.length} môn)',
-                                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
-                                      const Spacer(),
-                                      Text('$_totalCredits TC',
-                                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
-                                    ],
-                                  ),
-                                ),
-                                ..._registeredSections.asMap().entries.map((e) => _RegisteredRow(
-                                  item: e.value,
-                                  isLast: e.key == _registeredSections.length - 1,
-                                  regOpen: inWindow && !hasDebt,
-                                  onCancel: () async {
-                                    final sectionId = int.tryParse('${e.value['course_section_id']}') ?? 0;
-                                    if (sectionId == 0) return;
-                                    try {
-                                      await widget.apiClient.cancelCourseSection(sectionId);
-                                      _loadAll();
-                                    } on ApiException catch (err) {
-                                      if (mounted) {
-                                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-                                          content: Text(err.message),
-                                          backgroundColor: Colors.red.shade700,
-                                          behavior: SnackBarBehavior.floating,
-                                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-                                        ));
-                                      }
-                                    }
-                                  },
-                                )),
-                                // Footer tổng kết
-                                Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                                  decoration: BoxDecoration(
-                                    color: Colors.green.shade50,
-                                    borderRadius: const BorderRadius.vertical(bottom: Radius.circular(14)),
-                                    border: Border.all(color: Colors.green.shade100),
-                                  ),
-                                  child: Row(
-                                    children: [
-                                      Text('Tổng: ${_registeredSections.length} môn • $_totalCredits TC',
-                                        style: TextStyle(fontSize: 12, color: Colors.green.shade700)),
-                                      const Spacer(),
-                                      Text('Tạm tính: ${_money(_totalFee)}',
-                                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.green.shade800)),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-          ),
+          ],
+        ),
+      ),
+      body: TabBarView(
+        controller: _tabController,
+        children: [
+          _buildAllSections(hasDebt, inWindow, semesterOpen, semester, regEnd),
+          _buildSuggestionsTab(hasDebt, inWindow),
         ],
       ),
+    );
+  }
+
+  // ── Tab 1: Tất cả lớp HP ────────────────────────────────────────────────
+  Widget _buildAllSections(bool hasDebt, bool inWindow, bool semesterOpen,
+      Map<String, dynamic>? semester, String? regEnd) {
+    return Column(
+      children: [
+        // Banner nghiệp vụ
+        if (!_loadingStatus) ...[
+          if (hasDebt)
+            _StatusBanner(
+              icon: Icons.lock_rounded, color: Colors.red,
+              title: _regStatus?['academic_status'] == 'suspended' || _regStatus?['academic_status'] == 'debt'
+                  ? 'Bị khóa đăng ký do trạng thái học vụ'
+                  : 'Bị khóa đăng ký do nợ học phí quá hạn',
+              subtitle: 'Còn nợ ${_money(_regStatus?['total_remaining'])} • ${_regStatus?['overdue_count'] ?? _regStatus?['debt_count']} hóa đơn quá hạn',
+            )
+          else if (!semesterOpen)
+            const _StatusBanner(
+              icon: Icons.event_busy_rounded, color: Colors.grey,
+              title: 'Chưa có học kỳ mở đăng ký',
+              subtitle: 'Liên hệ Phòng Đào tạo để biết thêm thông tin',
+            )
+          else if (!inWindow)
+            _StatusBanner(
+              icon: Icons.schedule_rounded, color: Colors.orange,
+              title: 'Chưa trong thời gian đăng ký',
+              subtitle: regEnd != null ? 'Hạn đăng ký: ${_fmtDate(regEnd)}' : 'Xem lịch tại Phòng Đào tạo',
+            )
+          else if (semester != null)
+            _StatusBanner(
+              icon: Icons.check_circle_rounded, color: Colors.green,
+              title: 'Đang trong thời gian đăng ký',
+              subtitle: '${semester['semester_name'] ?? ''} • Hạn: ${_fmtDate(regEnd ?? '')}',
+            ),
+        ],
+        // Search + Filter
+        Container(
+          color: Colors.white,
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+          child: Column(
+            children: [
+              TextField(
+                decoration: InputDecoration(
+                  hintText: 'Tìm mã môn, tên môn, mã lớp, giảng viên...',
+                  prefixIcon: const Icon(Icons.search_rounded),
+                  suffixIcon: _search.isNotEmpty
+                      ? IconButton(icon: const Icon(Icons.clear), onPressed: () => setState(() => _search = ''))
+                      : null,
+                  filled: true, fillColor: const Color(0xFFF5F7FA),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(12), borderSide: BorderSide.none),
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                ),
+                onChanged: (v) => setState(() => _search = v),
+              ),
+              const SizedBox(height: 8),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(children: [
+                  _FilterChip(
+                    label: '🏫 Lớp của tôi',
+                    value: 'my_class',
+                    current: _filter,
+                    onTap: (v) => setState(() => _filter = v),
+                    color: const Color(0xFF1565C0),
+                  ),
+                  _FilterChip(
+                    label: '📚 Chưa học',
+                    value: 'not_studied',
+                    current: _filter,
+                    onTap: (v) => setState(() => _filter = v),
+                    color: Colors.green.shade700,
+                  ),
+                  _FilterChip(
+                    label: '🔄 Học lại',
+                    value: 'retake',
+                    current: _filter,
+                    onTap: (v) => setState(() => _filter = v),
+                    color: Colors.orange.shade700,
+                  ),
+                  _FilterChip(
+                    label: '🌐 Môn chung',
+                    value: 'general',
+                    current: _filter,
+                    onTap: (v) => setState(() => _filter = v),
+                    color: Colors.purple.shade700,
+                  ),
+                  _FilterChip(
+                    label: '⚠ Trùng lịch',
+                    value: 'conflict',
+                    current: _filter,
+                    onTap: (v) => setState(() => _filter = v),
+                    color: Colors.red.shade700,
+                  ),
+                  _FilterChip(
+                    label: 'Tất cả',
+                    value: 'all',
+                    current: _filter,
+                    onTap: (v) => setState(() => _filter = v),
+                  ),
+                ]),
+              ),
+            ],
+          ),
+        ),
+        // Count bar
+        if (!_loading && _error == null)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+            color: const Color(0xFFF5F7FA),
+            child: Row(children: [
+              Text('${_filtered.length} lớp học phần', style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+              const Spacer(),
+              if (_registeredSections.isNotEmpty)
+                Text('Đã đăng ký: $_totalCredits TC • ${_money(_totalFee)}',
+                  style: TextStyle(fontSize: 12, color: Colors.green.shade700, fontWeight: FontWeight.w600)),
+            ]),
+          ),
+        // List
+        Expanded(
+          child: _loading
+              ? const Center(child: CircularProgressIndicator())
+              : _error != null
+                  ? _ErrorView(message: _error!, onRetry: _loadAll)
+                  : _filtered.isEmpty
+                      ? Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+                          Icon(Icons.search_off_rounded, size: 56, color: Colors.grey.shade300),
+                          const SizedBox(height: 12),
+                          Text(_search.isEmpty ? 'Không có lớp học phần nào' : 'Không tìm thấy kết quả',
+                            style: TextStyle(color: Colors.grey.shade500)),
+                        ]))
+                      : ListView(
+                          padding: const EdgeInsets.all(12),
+                          children: [
+                            ..._filtered.map((item) => Padding(
+                              padding: const EdgeInsets.only(bottom: 10),
+                              child: _SectionCard(
+                                item: item,
+                                blocked: hasDebt || !inWindow,
+                                onRegister: () => _register(item),
+                                mySubjectIds: _mySubjectIds,
+                              ),
+                            )),
+                            if (_registeredSections.isNotEmpty) ...[
+                              const SizedBox(height: 8),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                decoration: BoxDecoration(color: Colors.green.shade700, borderRadius: const BorderRadius.vertical(top: Radius.circular(14))),
+                                child: Row(children: [
+                                  const Icon(Icons.check_circle_rounded, color: Colors.white, size: 16),
+                                  const SizedBox(width: 8),
+                                  Text('Học phần đã đăng ký (${_registeredSections.length} môn)',
+                                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+                                  const Spacer(),
+                                  Text('$_totalCredits TC', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+                                ]),
+                              ),
+                              ..._registeredSections.asMap().entries.map((e) => _RegisteredRow(
+                                item: e.value,
+                                isLast: e.key == _registeredSections.length - 1,
+                                regOpen: inWindow && !hasDebt,
+                                onCancel: () async {
+                                  final sectionId = int.tryParse('${e.value['course_section_id']}') ?? 0;
+                                  if (sectionId == 0) return;
+                                  try {
+                                    await widget.apiClient.cancelCourseSection(sectionId);
+                                    _loadAll();
+                                  } on ApiException catch (err) {
+                                    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+                                      content: Text(err.message), backgroundColor: Colors.red.shade700,
+                                      behavior: SnackBarBehavior.floating,
+                                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                                    ));
+                                  }
+                                },
+                              )),
+                              Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                                decoration: BoxDecoration(
+                                  color: Colors.green.shade50,
+                                  borderRadius: const BorderRadius.vertical(bottom: Radius.circular(14)),
+                                  border: Border.all(color: Colors.green.shade100),
+                                ),
+                                child: Row(children: [
+                                  Text('Tổng: ${_registeredSections.length} môn • $_totalCredits TC',
+                                    style: TextStyle(fontSize: 12, color: Colors.green.shade700)),
+                                  const Spacer(),
+                                  Text('Tạm tính: ${_money(_totalFee)}',
+                                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: Colors.green.shade800)),
+                                ]),
+                              ),
+                            ],
+                          ],
+                        ),
+        ),
+      ],
+    );
+  }
+
+  // ── Tab 2: Gợi ý thông minh ─────────────────────────────────────────────
+  Widget _buildSuggestionsTab(bool hasDebt, bool inWindow) {
+    if (_loadingSuggestions) return const Center(child: CircularProgressIndicator());
+
+    if (_suggestions.isEmpty) {
+      return Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Icon(Icons.auto_awesome_rounded, size: 64, color: Colors.grey.shade300),
+        const SizedBox(height: 16),
+        Text('Không có gợi ý nào', style: TextStyle(color: Colors.grey.shade500, fontSize: 15)),
+        const SizedBox(height: 8),
+        Text('Bạn đã đăng ký đủ môn hoặc chưa có CTĐT.',
+          style: TextStyle(fontSize: 12, color: Colors.grey.shade400), textAlign: TextAlign.center),
+      ]));
+    }
+
+    // Cảnh báo quá tải tín chỉ
+    final overload = _totalCredits > 24;
+
+    return Column(
+      children: [
+        // Header info
+        Container(
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 10),
+          color: Colors.amber.shade50,
+          child: Row(children: [
+            const Icon(Icons.auto_awesome_rounded, color: Colors.amber, size: 18),
+            const SizedBox(width: 8),
+            Expanded(child: Text(
+              'Gợi ý ${_suggestions.length} môn phù hợp theo CTĐT và lịch học của bạn',
+              style: TextStyle(fontSize: 12, color: Colors.amber.shade900),
+            )),
+          ]),
+        ),
+        if (overload)
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            color: Colors.red.shade50,
+            child: Row(children: [
+              Icon(Icons.warning_rounded, color: Colors.red.shade700, size: 16),
+              const SizedBox(width: 8),
+              Text('Đã đăng ký $_totalCredits TC — vượt giới hạn 24 TC/học kỳ',
+                style: TextStyle(fontSize: 12, color: Colors.red.shade700, fontWeight: FontWeight.w600)),
+            ]),
+          ),
+        // Danh sách gợi ý
+        Expanded(
+          child: ListView.separated(
+            padding: const EdgeInsets.all(12),
+            itemCount: _suggestions.length,
+            separatorBuilder: (_, __) => const SizedBox(height: 10),
+            itemBuilder: (context, i) {
+              final s = _suggestions[i];
+              final tags = (s['_tags'] as List? ?? []).cast<String>();
+              final score = s['_score'] as int? ?? 0;
+              final hasConflict = s['has_schedule_conflict'] == true;
+              final prereqMet = s['prerequisite_met'] != false;
+              final borderColor = hasConflict
+                  ? Colors.red.shade300
+                  : !prereqMet
+                      ? Colors.orange.shade300
+                      : Colors.green.shade300;
+
+              return Container(
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border(left: BorderSide(color: borderColor, width: 4)),
+                  boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.04), blurRadius: 8)],
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    Row(children: [
+                      Expanded(child: Text('${s['subject_name'] ?? ''}',
+                        style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14))),
+                      // Score badge
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: score > 30 ? Colors.green.shade100 : score > 0 ? Colors.orange.shade100 : Colors.red.shade100,
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Text(
+                          score > 30 ? '⭐ Rất phù hợp' : score > 0 ? '👍 Phù hợp' : '⚠️ Cân nhắc',
+                          style: TextStyle(
+                            fontSize: 10, fontWeight: FontWeight.bold,
+                            color: score > 30 ? Colors.green.shade800 : score > 0 ? Colors.orange.shade800 : Colors.red.shade800,
+                          ),
+                        ),
+                      ),
+                    ]),
+                    const SizedBox(height: 6),
+                    Text('${s['section_code'] ?? ''} • GV: ${s['teacher_name'] ?? 'Chưa phân công'}',
+                      style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                    Text('Phòng: ${s['room'] ?? '-'} • ${s['credits'] ?? ''} TC',
+                      style: TextStyle(fontSize: 12, color: Colors.grey.shade600)),
+                    // Tags
+                    if (tags.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Wrap(spacing: 6, runSpacing: 4, children: tags.map((tag) => Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFFF5F7FA),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(tag, style: const TextStyle(fontSize: 11)),
+                      )).toList()),
+                    ],
+                    const SizedBox(height: 10),
+                    Builder(builder: (ctx) {
+                      final subId = int.tryParse('${s['subject_id'] ?? 0}') ?? 0;
+                      final isReg = _mySubjectIds.contains(subId)
+                          || s['my_status'] == 'registered'
+                          || s['my_status'] == 'auto_enrolled';
+                      if (isReg) {
+                        return Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(vertical: 10),
+                          decoration: BoxDecoration(
+                            color: Colors.green.shade50,
+                            borderRadius: BorderRadius.circular(8),
+                            border: Border.all(color: Colors.green.shade200),
+                          ),
+                          child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                            Icon(Icons.check_circle_rounded, size: 16, color: Colors.green.shade700),
+                            const SizedBox(width: 6),
+                            Text('Đã đăng ký môn này',
+                              style: TextStyle(fontSize: 13, color: Colors.green.shade700, fontWeight: FontWeight.w600)),
+                          ]),
+                        );
+                      }
+                      return SizedBox(
+                        width: double.infinity,
+                        child: FilledButton.icon(
+                          icon: const Icon(Icons.add_rounded, size: 16),
+                          label: const Text('Đăng ký môn này'),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(double.infinity, 38),
+                            backgroundColor: hasConflict || !prereqMet || hasDebt || !inWindow
+                                ? Colors.grey : const Color(0xFF1565C0),
+                          ),
+                          onPressed: hasDebt || !inWindow || hasConflict ? null : () => _register(s),
+                        ),
+                      );
+                    }),
+                  ]),
+                ),
+              );
+            },
+          ),
+        ),
+      ],
     );
   }
 
@@ -581,10 +893,12 @@ class _SectionCard extends StatelessWidget {
     required this.item,
     required this.blocked,
     required this.onRegister,
+    required this.mySubjectIds,
   });
   final Map<String, dynamic> item;
   final bool blocked;
   final VoidCallback onRegister;
+  final Set<int> mySubjectIds;
 
   @override
   Widget build(BuildContext context) {
@@ -593,12 +907,28 @@ class _SectionCard extends StatelessWidget {
     final isFull = max > 0 && current >= max;
     final pct = max > 0 ? current / max : 0.0;
     final ds = '${item['day_sessions'] ?? ''}';
-    final canRegister = !isFull && !blocked;
+
+    // Đã đăng ký môn này (bất kỳ lớp nào) — check theo subject_id
+    final subjectId = int.tryParse('${item['subject_id'] ?? 0}') ?? 0;
+    final myStatus = '${item['my_status'] ?? ''}';
+    final isThisSectionRegistered = myStatus == 'registered' || myStatus == 'auto_enrolled';
+    final isSubjectRegistered = mySubjectIds.contains(subjectId);
+    // Đã đăng ký = đã đăng ký môn này ở bất kỳ lớp nào trong HK
+    final isRegistered = isSubjectRegistered || isThisSectionRegistered;
+
+    // Nhãn trạng thái
+    final isRetake = item['is_retake'] == true || item['is_retake'] == 1;
+    final hasPassed = item['has_passed'] == true || item['has_passed'] == 1;
+
+    final canRegister = !isFull && !blocked && !isRegistered;
 
     return Container(
       decoration: BoxDecoration(
         color: Colors.white,
         borderRadius: BorderRadius.circular(16),
+        border: isRegistered
+            ? Border.all(color: Colors.green.shade300, width: 1.5)
+            : null,
         boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.04), blurRadius: 10)],
       ),
       child: Column(
@@ -607,9 +937,11 @@ class _SectionCard extends StatelessWidget {
           Container(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             decoration: BoxDecoration(
-              color: isFull
-                  ? Colors.red.withOpacity(0.05)
-                  : const Color(0xFF1565C0).withOpacity(0.05),
+              color: isRegistered
+                  ? Colors.green.withOpacity(0.07)
+                  : isFull
+                      ? Colors.red.withOpacity(0.05)
+                      : const Color(0xFF1565C0).withOpacity(0.05),
               borderRadius: const BorderRadius.vertical(top: Radius.circular(16)),
             ),
             child: Row(
@@ -618,21 +950,65 @@ class _SectionCard extends StatelessWidget {
                   child: Text('${item['subject_name'] ?? ''}',
                     style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
                 ),
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: isFull ? Colors.red.withOpacity(0.1) : Colors.green.withOpacity(0.1),
-                    borderRadius: BorderRadius.circular(20),
-                  ),
-                  child: Text(
-                    '$current/$max',
-                    style: TextStyle(
-                      color: isFull ? Colors.red.shade700 : Colors.green.shade700,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
+                // Badge đã đăng ký
+                if (isRegistered)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.green.withOpacity(0.15),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(Icons.check_circle_rounded, size: 13, color: Colors.green.shade700),
+                      const SizedBox(width: 4),
+                      Text('Đã đăng ký',
+                        style: TextStyle(color: Colors.green.shade700, fontSize: 12, fontWeight: FontWeight.bold)),
+                    ]),
+                  )
+                else if (hasPassed)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.blue.withOpacity(0.1),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(Icons.verified_rounded, size: 13, color: Colors.blue.shade700),
+                      const SizedBox(width: 4),
+                      Text('Đã qua',
+                        style: TextStyle(color: Colors.blue.shade700, fontSize: 12, fontWeight: FontWeight.bold)),
+                    ]),
+                  )
+                else if (isRetake)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: Colors.orange.withOpacity(0.12),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(mainAxisSize: MainAxisSize.min, children: [
+                      Icon(Icons.replay_rounded, size: 13, color: Colors.orange.shade700),
+                      const SizedBox(width: 4),
+                      Text('Học lại',
+                        style: TextStyle(color: Colors.orange.shade700, fontSize: 12, fontWeight: FontWeight.bold)),
+                    ]),
+                  )
+                else
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: isFull ? Colors.red.withOpacity(0.1) : Colors.green.withOpacity(0.1),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Text(
+                      '$current/$max',
+                      style: TextStyle(
+                        color: isFull ? Colors.red.shade700 : Colors.green.shade700,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
                   ),
-                ),
               ],
             ),
           ),
@@ -673,22 +1049,35 @@ class _SectionCard extends StatelessWidget {
                         )),
                     ),
                     const Spacer(),
-                    FilledButton(
-                      onPressed: canRegister ? onRegister : null,
-                      style: FilledButton.styleFrom(
-                        minimumSize: const Size(90, 36),
-                        padding: const EdgeInsets.symmetric(horizontal: 16),
-                        backgroundColor: isFull
-                            ? Colors.grey
-                            : blocked
-                                ? Colors.grey
-                                : const Color(0xFF1565C0),
+                    // Nút đăng ký / trạng thái
+                    if (isRegistered)
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                        decoration: BoxDecoration(
+                          color: Colors.green.shade50,
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.green.shade200),
+                        ),
+                        child: Row(mainAxisSize: MainAxisSize.min, children: [
+                          Icon(Icons.check_rounded, size: 15, color: Colors.green.shade700),
+                          const SizedBox(width: 6),
+                          Text('Đã đăng ký',
+                            style: TextStyle(fontSize: 13, color: Colors.green.shade700, fontWeight: FontWeight.w600)),
+                        ]),
+                      )
+                    else
+                      FilledButton(
+                        onPressed: canRegister ? onRegister : null,
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(90, 36),
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          backgroundColor: isFull ? Colors.grey : blocked ? Colors.grey : const Color(0xFF1565C0),
+                        ),
+                        child: Text(
+                          isFull ? 'Đã đầy' : blocked ? 'Bị khóa' : 'Đăng ký',
+                          style: const TextStyle(fontSize: 13),
+                        ),
                       ),
-                      child: Text(
-                        isFull ? 'Đã đầy' : (blocked ? 'Bị khóa' : 'Đăng ký'),
-                        style: const TextStyle(fontSize: 13),
-                      ),
-                    ),
                   ],
                 ),
               ],

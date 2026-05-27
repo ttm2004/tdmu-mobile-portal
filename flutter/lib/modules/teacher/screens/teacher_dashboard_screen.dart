@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../../services/api_client.dart';
+import '../../../screens/notifications_screen.dart';
 import 'teacher_evaluation_screen.dart';
 import 'teacher_exam_schedule_screen.dart';
 import 'teacher_export_students_screen.dart';
@@ -143,6 +144,13 @@ class _TeacherDashboardScreenState extends State<TeacherDashboardScreen> {
             backgroundColor: const Color(0xFF2E7D32),
             title: const Text('Cổng giảng viên'),
             actions: [
+              IconButton(
+                icon: const Icon(Icons.notifications_outlined),
+                tooltip: 'Thông báo',
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => NotificationsScreen(apiClient: widget.apiClient)),
+                ),
+              ),
               IconButton(icon: const Icon(Icons.refresh), onPressed: _load),
             ],
           ),

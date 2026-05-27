@@ -12,6 +12,7 @@ import 'student_register_subject_screen.dart';
 import 'student_semester_timetable_screen.dart';
 import 'student_timetable_screen.dart';
 import 'student_tuition_screen.dart';
+import '../../../screens/notifications_screen.dart';
 
 class StudentDashboardScreen extends StatefulWidget {
   const StudentDashboardScreen({super.key, required this.apiClient});
@@ -146,7 +147,16 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
               ),
             ),
             title: const Text('Cổng sinh viên'),
-            actions: [IconButton(icon: const Icon(Icons.refresh), onPressed: _load)],
+            actions: [
+              IconButton(
+                icon: const Icon(Icons.notifications_outlined),
+                tooltip: 'Thông báo',
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute(builder: (_) => NotificationsScreen(apiClient: widget.apiClient)),
+                ),
+              ),
+              IconButton(icon: const Icon(Icons.refresh), onPressed: _load),
+            ],
           ),
 
           SliverPadding(
@@ -293,22 +303,28 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
                       onTap: () => _push(StudentProfileScreen(apiClient: widget.apiClient))),
                     _FeatureTile(icon: Icons.app_registration_rounded, label: 'Đăng ký HP',
                       color: const Color(0xFF6A1B9A),
-                      onTap: () => _push(StudentRegisterSubjectScreen(apiClient: widget.apiClient))),
+                      onTap: () => _push(StudentRegisterSubjectScreen(apiClient: widget.apiClient),
+                        requiresTuitionCheck: true)),
                     _FeatureTile(icon: Icons.menu_book_rounded, label: 'Môn của tôi',
                       color: const Color(0xFF00695C),
-                      onTap: () => _push(StudentMySubjectsScreen(apiClient: widget.apiClient))),
+                      onTap: () => _push(StudentMySubjectsScreen(apiClient: widget.apiClient),
+                        requiresTuitionCheck: true)),
                     _FeatureTile(icon: Icons.calendar_month_rounded, label: 'TKB tuần',
                       color: const Color(0xFFE65100),
-                      onTap: () => _push(StudentTimetableScreen(apiClient: widget.apiClient))),
+                      onTap: () => _push(StudentTimetableScreen(apiClient: widget.apiClient),
+                        requiresTuitionCheck: true)),
                     _FeatureTile(icon: Icons.view_week_rounded, label: 'TKB học kỳ',
                       color: const Color(0xFF558B2F),
-                      onTap: () => _push(StudentSemesterTimetableScreen(apiClient: widget.apiClient))),
+                      onTap: () => _push(StudentSemesterTimetableScreen(apiClient: widget.apiClient),
+                        requiresTuitionCheck: true)),
                     _FeatureTile(icon: Icons.event_available_rounded, label: 'Lịch thi',
                       color: const Color(0xFFC62828),
-                      onTap: () => _push(StudentExamScheduleScreen(apiClient: widget.apiClient))),
+                      onTap: () => _push(StudentExamScheduleScreen(apiClient: widget.apiClient),
+                        requiresTuitionCheck: true)),
                     _FeatureTile(icon: Icons.fact_check_rounded, label: 'Điểm',
                       color: const Color(0xFF1565C0),
-                      onTap: () => _push(StudentGradesScreen(apiClient: widget.apiClient))),
+                      onTap: () => _push(StudentGradesScreen(apiClient: widget.apiClient),
+                        requiresTuitionCheck: true)),
                     _FeatureTile(icon: Icons.account_tree_rounded, label: 'CTĐT',
                       color: const Color(0xFF4527A0),
                       onTap: () => _push(StudentCurriculumScreen(apiClient: widget.apiClient))),
@@ -365,22 +381,13 @@ class _StudentDashboardScreenState extends State<StudentDashboardScreen> {
   }
 
   // Màn hình cần kiểm tra khóa học phí (giống web)
-  static const _lockedScreenTypes = {
-    'StudentTimetableScreen',
-    'StudentSemesterTimetableScreen',
-    'StudentMySubjectsScreen',
-    'StudentGradesScreen',
-    'StudentExamScheduleScreen',
-    'StudentRegisterSubjectScreen',
-  };
-
-  void _push(Widget screen) {
-    final typeName = screen.runtimeType.toString();
-    final needsLock = _lockedScreenTypes.contains(typeName);
+  // Dùng boolean flag thay vì runtimeType.toString() để tránh vỡ khi build
+  // release với --obfuscate (obfuscation đổi tên class thành A, B, C...).
+  void _push(Widget screen, {bool requiresTuitionCheck = false}) {
     final tuitionScreen = StudentTuitionScreen(apiClient: widget.apiClient);
 
     Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => needsLock
+      builder: (_) => requiresTuitionCheck
           ? TuitionLockGuard(
               apiClient: widget.apiClient,
               onViewTuition: () => Navigator.of(context).pushReplacement(

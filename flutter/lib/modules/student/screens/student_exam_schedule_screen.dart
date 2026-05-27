@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:add_2_calendar/add_2_calendar.dart';
 
 import '../../../services/api_client.dart';
+import '../../../services/cache_service.dart';
 
 class StudentExamScheduleScreen extends StatefulWidget {
   const StudentExamScheduleScreen({super.key, required this.apiClient});
@@ -14,6 +16,8 @@ class _StudentExamScheduleScreenState extends State<StudentExamScheduleScreen> {
   List<Map<String, dynamic>> _exams = [];
   bool _loading = true;
   String? _error;
+  bool _fromCache = false;
+  String? _cacheLabel;
 
   Map<String, List<Map<String, dynamic>>> _bySemester = {};
   List<String> _semesterOrder = [];
@@ -33,37 +37,147 @@ class _StudentExamScheduleScreenState extends State<StudentExamScheduleScreen> {
   }
 
   Future<void> _load() async {
-    setState(() { _loading = true; _error = null; });
+    setState(() { _loading = true; _error = null; _fromCache = false; });
     try {
       // Dùng endpoint my-student: JOIN qua student_subjects (giống student/exam_schedule.php)
       final rows = await widget.apiClient.myStudentExamSchedules();
       final exams = rows.cast<Map<String, dynamic>>();
 
-      // Nhóm theo học kỳ (dùng semester_id để đảm bảo thứ tự đúng)
-      final bySem = <String, List<Map<String, dynamic>>>{};
-      final semOrder = <String>[];
-      for (final e in exams) {
-        final key = '${e['semester_name'] ?? ''} ${e['school_year'] ?? ''}'.trim();
-        if (!bySem.containsKey(key)) semOrder.add(key);
-        bySem.putIfAbsent(key, () => []).add(e);
-      }
+      // Lưu cache
+      await CacheService.instance.set(CacheService.keyExamSchedule, exams);
 
-      // Đếm lịch thi bị hủy — đếm từ API trả về eligible_to_exam == 0
-      final ineligibleCount = exams.where((e) =>
-        e['eligible_to_exam'] == 0 || e['eligible_to_exam'] == false).length;
-
-      if (mounted) {
-        setState(() {
-          _exams = exams;
-          _bySemester = bySem;
-          _semesterOrder = semOrder;
-          _selectedSemKey = semOrder.isNotEmpty ? semOrder.first : null;
-          _ineligibleCount = ineligibleCount;
-          _loading = false;
-        });
-      }
+      _applyExams(exams, fromCache: false);
     } catch (e) {
-      if (mounted) setState(() { _error = e.toString(); _loading = false; });
+      // Thử load từ cache khi mất mạng
+      final cached = await CacheService.instance.get<List<dynamic>>(
+          CacheService.keyExamSchedule, CacheService.ttlExamSchedule);
+      if (cached != null) {
+        final exams = cached.data.cast<Map<String, dynamic>>();
+        _applyExams(exams, fromCache: true, cacheLabel: cached.cachedAtLabel);
+      } else {
+        if (mounted) setState(() { _error = e.toString(); _loading = false; });
+      }
+    }
+  }
+
+  void _applyExams(List<Map<String, dynamic>> exams, {bool fromCache = false, String? cacheLabel}) {
+    // Nhóm theo học kỳ (dùng semester_id để đảm bảo thứ tự đúng)
+    final bySem = <String, List<Map<String, dynamic>>>{};
+    final semOrder = <String>[];
+    for (final e in exams) {
+      final key = '${e['semester_name'] ?? ''} ${e['school_year'] ?? ''}'.trim();
+      if (!bySem.containsKey(key)) semOrder.add(key);
+      bySem.putIfAbsent(key, () => []).add(e);
+    }
+
+    // Đếm lịch thi bị hủy — đếm từ API trả về eligible_to_exam == 0
+    final ineligibleCount = exams.where((e) =>
+      e['eligible_to_exam'] == 0 || e['eligible_to_exam'] == false).length;
+
+    if (mounted) {
+      setState(() {
+        _exams = exams;
+        _bySemester = bySem;
+        _semesterOrder = semOrder;
+        _selectedSemKey = semOrder.isNotEmpty ? semOrder.first : null;
+        _ineligibleCount = ineligibleCount;
+        _loading = false;
+        _fromCache = fromCache;
+        _cacheLabel = cacheLabel;
+      });
+    }
+  }
+
+  /// Xuất một lịch thi ra Calendar hệ thống
+  void _exportOneToCalendar(Map<String, dynamic> exam) {
+    final examDateStr = '${exam['exam_date'] ?? ''}';
+    final examDate = DateTime.tryParse(examDateStr);
+    if (examDate == null) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Không có ngày thi để xuất lịch.'),
+        behavior: SnackBarBehavior.floating,
+      ));
+      return;
+    }
+
+    final subjectName = '${exam['subject_name'] ?? 'Lịch thi'}';
+    final room = '${exam['room'] ?? ''}';
+    final shift = '${exam['exam_shift'] ?? ''}';
+
+    // Tính giờ bắt đầu theo ca thi
+    final startHour = switch (shift) {
+      '1' || 'sang' => 7,
+      '2' || 'chieu' => 13,
+      '3' || 'toi' => 18,
+      _ => 7,
+    };
+    final start = DateTime(examDate.year, examDate.month, examDate.day, startHour, 0);
+    final end = start.add(const Duration(hours: 2));
+
+    final event = Event(
+      title: 'Thi: $subjectName',
+      description: 'Môn: $subjectName\nPhòng: $room\nCa: $shift',
+      location: room,
+      startDate: start,
+      endDate: end,
+      allDay: false,
+    );
+
+    Add2Calendar.addEvent2Cal(event);
+  }
+
+  /// Xuất tất cả lịch thi của học kỳ đang chọn ra Calendar
+  Future<void> _exportAllToCalendar() async {
+    final currentExams = _selectedSemKey != null ? (_bySemester[_selectedSemKey] ?? []) : <Map<String, dynamic>>[];
+    final validExams = currentExams.where((e) => DateTime.tryParse('${e['exam_date'] ?? ''}') != null).toList();
+
+    if (validExams.isEmpty) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Không có lịch thi nào để xuất.'),
+        behavior: SnackBarBehavior.floating,
+      ));
+      return;
+    }
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (_) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+        title: const Row(children: [
+          Icon(Icons.calendar_month_rounded, color: Color(0xFF1565C0)),
+          SizedBox(width: 8),
+          Text('Xuất lịch thi'),
+        ]),
+        content: Text('Xuất ${validExams.length} lịch thi vào ứng dụng Lịch trên điện thoại?'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Hủy')),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Xuất tất cả'),
+          ),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+
+    int count = 0;
+    for (final exam in validExams) {
+      _exportOneToCalendar(exam);
+      count++;
+      await Future.delayed(const Duration(milliseconds: 300));
+    }
+
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Row(children: [
+          const Icon(Icons.check_circle_rounded, color: Colors.white, size: 18),
+          const SizedBox(width: 8),
+          Text('Đã xuất $count lịch thi vào Calendar'),
+        ]),
+        backgroundColor: Colors.green.shade700,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ));
     }
   }
 
@@ -73,6 +187,13 @@ class _StudentExamScheduleScreenState extends State<StudentExamScheduleScreen> {
       appBar: AppBar(
         title: const Text('Lịch thi cuối kỳ'),
         actions: [
+          // Nút xuất tất cả lịch thi ra Calendar
+          if (_exams.isNotEmpty)
+            IconButton(
+              icon: const Icon(Icons.calendar_month_rounded),
+              tooltip: 'Xuất tất cả ra lịch',
+              onPressed: _exportAllToCalendar,
+            ),
           IconButton(
             icon: Icon(_tableView ? Icons.grid_view_rounded : Icons.table_rows_rounded),
             tooltip: _tableView ? 'Dạng thẻ' : 'Dạng bảng',
@@ -85,7 +206,35 @@ class _StudentExamScheduleScreenState extends State<StudentExamScheduleScreen> {
           ? const Center(child: CircularProgressIndicator())
           : _error != null
               ? Center(child: Text(_error!))
-              : _buildBody(),
+              : Column(
+                  children: [
+                    // Banner cache offline
+                    if (_fromCache)
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                        color: Colors.orange.shade50,
+                        child: Row(children: [
+                          Icon(Icons.offline_bolt_rounded, size: 16, color: Colors.orange.shade700),
+                          const SizedBox(width: 8),
+                          Expanded(child: Text(
+                            'Đang xem dữ liệu offline (cập nhật $_cacheLabel). Kết nối mạng để làm mới.',
+                            style: TextStyle(fontSize: 11, color: Colors.orange.shade800),
+                          )),
+                          TextButton(
+                            onPressed: _load,
+                            style: TextButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(horizontal: 8),
+                              minimumSize: Size.zero,
+                              foregroundColor: Colors.orange.shade700,
+                            ),
+                            child: const Text('Làm mới', style: TextStyle(fontSize: 11)),
+                          ),
+                        ]),
+                      ),
+                    Expanded(child: _buildBody()),
+                  ],
+                ),
     );
   }
 

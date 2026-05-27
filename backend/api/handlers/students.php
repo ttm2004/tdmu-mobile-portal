@@ -239,7 +239,8 @@ if ($method === 'GET' && $action === 'my-curriculum') {
     $stmt = $conn->prepare(
         "SELECT s.id, s.student_code, s.academic_status, u.full_name,
                 cl.class_name, m.id AS major_id, m.major_name, m.major_code,
-                COALESCE(m.total_credits, 120) AS total_credits, f.faculty_name
+                COALESCE(m.total_credits, 120) AS total_credits, f.faculty_name,
+                s.training_program_id, s.enrollment_year, s.cohort_id
          FROM students s
          JOIN users u ON s.user_id=u.id
          LEFT JOIN classes cl ON s.class_id=cl.id
@@ -254,26 +255,74 @@ if ($method === 'GET' && $action === 'my-curriculum') {
     if (!$student || empty($student['major_id'])) apiError('Sinh viên chưa được gán ngành đào tạo', 404);
 
     $majorId = (int)$student['major_id'];
+    $studentProgramId = (int)($student['training_program_id'] ?? 0);
+
     $hasCurr = 0;
-    $chk = $conn->prepare("SELECT COUNT(*) AS c FROM curriculum WHERE major_id=? AND deleted_at IS NULL");
-    $chk->bind_param('i', $majorId);
-    $chk->execute();
-    $hasCurr = (int)($chk->get_result()->fetch_assoc()['c'] ?? 0);
-    $chk->close();
+    // Ưu tiên lọc theo program_id của sinh viên nếu có
+    if ($studentProgramId > 0) {
+        $chk = $conn->prepare("SELECT COUNT(*) AS c FROM curriculum WHERE program_id=? AND deleted_at IS NULL");
+        $chk->bind_param('i', $studentProgramId);
+        $chk->execute();
+        $hasCurr = (int)($chk->get_result()->fetch_assoc()['c'] ?? 0);
+        $chk->close();
+    }
+    // Fallback: lọc theo major_id (program_id = NULL = dùng chung)
+    if ($hasCurr === 0) {
+        $chk = $conn->prepare("SELECT COUNT(*) AS c FROM curriculum WHERE major_id=? AND (program_id IS NULL OR program_id=0) AND deleted_at IS NULL");
+        $chk->bind_param('i', $majorId);
+        $chk->execute();
+        $hasCurr = (int)($chk->get_result()->fetch_assoc()['c'] ?? 0);
+        $chk->close();
+    }
+    // Fallback cuối: lấy tất cả theo major_id
+    if ($hasCurr === 0) {
+        $chk = $conn->prepare("SELECT COUNT(*) AS c FROM curriculum WHERE major_id=? AND deleted_at IS NULL");
+        $chk->bind_param('i', $majorId);
+        $chk->execute();
+        $hasCurr = (int)($chk->get_result()->fetch_assoc()['c'] ?? 0);
+        $chk->close();
+    }
 
     if ($hasCurr > 0) {
+        // Xác định điều kiện lọc: theo program_id hoặc major_id
+        $currWhere = '';
+        $currTypes = '';
+        $currParams = [];
+
+        if ($studentProgramId > 0) {
+            $chkProg = $conn->prepare("SELECT COUNT(*) AS c FROM curriculum WHERE program_id=? AND deleted_at IS NULL");
+            $chkProg->bind_param('i', $studentProgramId);
+            $chkProg->execute();
+            $hasByProg = (int)($chkProg->get_result()->fetch_assoc()['c'] ?? 0);
+            $chkProg->close();
+
+            if ($hasByProg > 0) {
+                $currWhere = 'c.program_id=?';
+                $currTypes = 'i';
+                $currParams = [$studentProgramId];
+            }
+        }
+        if (empty($currWhere)) {
+            // Fallback: major_id + program_id IS NULL
+            $currWhere = 'c.major_id=? AND (c.program_id IS NULL OR c.program_id=0)';
+            $currTypes = 'i';
+            $currParams = [$majorId];
+        }
+
         $stmt = $conn->prepare(
             "SELECT sub.id, sub.subject_code, sub.subject_name, sub.credits,
                     sub.theory_periods, sub.practice_periods,
                     COALESCE(sub.total_periods, sub.theory_periods + sub.practice_periods) AS total_periods,
-                    c.suggested_semester AS semester_order, c.semester_label, c.year_label,
+                    c.suggested_semester AS semester_order,
+                    c.semester_label, c.year_label,
                     c.subject_type,
                     CASE WHEN c.subject_type IN ('required','general') THEN 1 ELSE 0 END AS is_mandatory
              FROM curriculum c
              JOIN subjects sub ON c.subject_id=sub.id
-             WHERE c.major_id=? AND c.deleted_at IS NULL
+             WHERE $currWhere AND c.deleted_at IS NULL
              ORDER BY c.year_label ASC, c.suggested_semester ASC, sub.subject_name ASC"
         );
+        $stmt->bind_param($currTypes, ...$currParams);
     } else {
         $stmt = $conn->prepare(
             "SELECT id, subject_code, subject_name, credits, theory_periods, practice_periods,
@@ -282,6 +331,7 @@ if ($method === 'GET' && $action === 'my-curriculum') {
                     subject_type, CASE WHEN subject_type!='elective' THEN 1 ELSE 0 END AS is_mandatory
              FROM subjects
              WHERE major_id=?
+             GROUP BY id
              ORDER BY semester_order ASC, subject_type ASC, subject_name ASC"
         );
     }
@@ -291,12 +341,16 @@ if ($method === 'GET' && $action === 'my-curriculum') {
     $stmt->close();
 
     $stmt = $conn->prepare(
-        "SELECT sub.id AS subject_id, g.total_score, g.letter_grade, ss.status AS registration_status
+        "SELECT sub.id AS subject_id,
+                MAX(g.total_score) AS total_score,
+                SUBSTRING_INDEX(GROUP_CONCAT(g.letter_grade ORDER BY g.total_score DESC SEPARATOR ','), ',', 1) AS letter_grade,
+                MAX(ss.status) AS registration_status
          FROM student_subjects ss
          JOIN course_sections cs ON ss.course_section_id=cs.id
          JOIN subjects sub ON cs.subject_id=sub.id
          LEFT JOIN grades g ON g.student_subject_id=ss.id
-         WHERE ss.student_id=?"
+         WHERE ss.student_id=?
+         GROUP BY sub.id"
     );
     $sid = (int)$student['id'];
     $stmt->bind_param('i', $sid);
@@ -399,6 +453,42 @@ if ($method === 'GET' && $action === 'my-sections-for-register') {
     $mySubStmt->close();
     foreach ($mySubRows as $r) $mySubjectIds[] = (int)$r['subject_id'];
 
+    // Lấy tất cả môn đã đăng ký từ trước (mọi học kỳ) — để check học lại
+    $allPassedSubjectIds = [];
+    $allFailedSubjectIds = [];
+    $histStmt = $conn->prepare("
+        SELECT DISTINCT cs.subject_id,
+               MAX(CASE WHEN g.final_score >= 5 THEN 1 ELSE 0 END) AS passed
+        FROM student_subjects ss
+        JOIN course_sections cs ON ss.course_section_id=cs.id
+        LEFT JOIN grades g ON g.student_subject_id=ss.id
+        WHERE ss.student_id=?
+        GROUP BY cs.subject_id
+    ");
+    $histStmt->bind_param('i', $studentId);
+    $histStmt->execute();
+    $histRows = $histStmt->get_result()->fetch_all(MYSQLI_ASSOC);
+    $histStmt->close();
+    foreach ($histRows as $r) {
+        if ((int)$r['passed'] === 1) $allPassedSubjectIds[] = (int)$r['subject_id'];
+        else $allFailedSubjectIds[] = (int)$r['subject_id'];
+    }
+
+    // Lấy danh sách môn trong CTĐT của sinh viên
+    $curriculumSubjectIds = [];
+    $cohortId = (int)($student['cohort_id'] ?? 0);
+    $trainingProgramId = (int)($student['training_program_id'] ?? 0);
+    $currWhereSec = $majorId > 0 ? "major_id=$majorId" : "1=0";
+    if ($trainingProgramId > 0) {
+        $currWhereSec = "program_id=$trainingProgramId";
+    }
+    $currSubStmt = $conn->query("SELECT DISTINCT subject_id FROM curriculum WHERE $currWhereSec AND deleted_at IS NULL");
+    if ($currSubStmt) {
+        foreach ($currSubStmt->fetch_all(MYSQLI_ASSOC) as $r) {
+            $curriculumSubjectIds[] = (int)$r['subject_id'];
+        }
+    }
+
     // Lấy danh sách lớp HP theo CTĐT của sinh viên
     $hasCurriculum = (int)($conn->query("SELECT COUNT(*) AS c FROM curriculum WHERE major_id=$majorId AND deleted_at IS NULL")->fetch_assoc()['c'] ?? 0);
 
@@ -406,6 +496,7 @@ if ($method === 'GET' && $action === 'my-sections-for-register') {
         $stmtSec = $conn->prepare("
             SELECT cs.id, cs.section_code, cs.status, cs.max_students, cs.current_students,
                    cs.room, cs.day_sessions, cs.start_date, cs.end_date, cs.tuition_fee,
+                   COALESCE(cs.target_cohort_id, 0) AS target_cohort_id,
                    s.id AS subject_id, s.subject_code, s.subject_name, s.credits, s.subject_type,
                    sm.semester_name, sm.school_year,
                    COALESCE(ut.full_name, 'Chưa phân công') AS teacher_name,
@@ -427,14 +518,17 @@ if ($method === 'GET' && $action === 'my-sections-for-register') {
                     AND cur.major_id=?
                     AND cur.deleted_at IS NULL
               )
-            ORDER BY s.subject_name, cs.section_code
+            ORDER BY
+              CASE WHEN COALESCE(cs.target_cohort_id,0) = ? THEN 0 ELSE 1 END,
+              s.subject_name, cs.section_code
         ");
-        $stmtSec->bind_param('iiiisi', $studentId, $studentId, $studentId, $semId, $studentDataMode, $majorId);
+        $stmtSec->bind_param('iiiisii', $studentId, $studentId, $studentId, $semId, $studentDataMode, $majorId, $cohortId);
     } else {
         // Fallback: lấy tất cả lớp mở trong học kỳ
         $stmtSec = $conn->prepare("
             SELECT cs.id, cs.section_code, cs.status, cs.max_students, cs.current_students,
                    cs.room, cs.day_sessions, cs.start_date, cs.end_date, cs.tuition_fee,
+                   COALESCE(cs.target_cohort_id, 0) AS target_cohort_id,
                    s.id AS subject_id, s.subject_code, s.subject_name, s.credits, s.subject_type,
                    sm.semester_name, sm.school_year,
                    COALESCE(ut.full_name, 'Chưa phân công') AS teacher_name,
@@ -475,6 +569,18 @@ if ($method === 'GET' && $action === 'my-sections-for-register') {
         $sec['has_schedule_conflict'] = !empty($conflicts);
         $sec['schedule_conflicts'] = $conflicts;
         $sec['has_subject_duplicate'] = in_array((int)$sec['subject_id'], $mySubjectIds, true);
+        // Môn đã đăng ký theo subject_id (bất kỳ lớp nào trong HK này)
+        $sec['subject_registered'] = in_array((int)$sec['subject_id'], $mySubjectIds, true);
+        // Môn trong CTĐT
+        $sec['in_curriculum'] = empty($curriculumSubjectIds) || in_array((int)$sec['subject_id'], $curriculumSubjectIds, true);
+        // Lớp dành cho khóa của SV
+        $sec['is_my_cohort'] = ($cohortId > 0 && (int)($sec['target_cohort_id'] ?? 0) === $cohortId)
+                               || (int)($sec['target_cohort_id'] ?? 0) === 0;
+        // Học lại: đã học môn này nhưng chưa qua
+        $sec['is_retake'] = in_array((int)$sec['subject_id'], $allFailedSubjectIds, true)
+                            && !in_array((int)$sec['subject_id'], $allPassedSubjectIds, true);
+        // Môn chung (general)
+        $sec['is_general'] = ($sec['subject_type'] ?? '') === 'general';
     }
     unset($sec);
 
@@ -513,6 +619,8 @@ if ($method === 'GET' && $action === 'my-sections-for-register') {
         'total_credits' => $totalCredits,
         'total_fee' => $totalFee,
         'my_slots' => $mySlots,
+        'cohort_id' => $cohortId,
+        'my_subject_ids' => $mySubjectIds,
     ]);
 }
 

@@ -17,7 +17,7 @@ class TeacherGradesScreen extends StatefulWidget {
 
 class _TeacherGradesScreenState extends State<TeacherGradesScreen> {
   List<Map<String, dynamic>> _courses = [];
-  List<Map<String, dynamic>> _openWindows = []; // lớp đang mở nhập điểm
+  List<Map<String, dynamic>> _openWindows = [];
   bool _loadingCourses = true;
   String? _error;
 
@@ -25,11 +25,25 @@ class _TeacherGradesScreenState extends State<TeacherGradesScreen> {
   String? _selectedSectionName;
   List<Map<String, dynamic>> _grades = [];
   bool _loadingGrades = false;
+  bool _savingBatch = false;
+
+  // Controllers cho nhập nhanh hàng loạt
+  final Map<int, TextEditingController> _quickFinalCtrl = {};
+  final Map<int, TextEditingController> _quickProcessCtrl = {};
+  final Map<int, TextEditingController> _quickMidtermCtrl = {};
 
   @override
   void initState() {
     super.initState();
     _loadCourses();
+  }
+
+  @override
+  void dispose() {
+    for (final c in _quickFinalCtrl.values) c.dispose();
+    for (final c in _quickProcessCtrl.values) c.dispose();
+    for (final c in _quickMidtermCtrl.values) c.dispose();
+    super.dispose();
   }
 
   Future<void> _loadCourses() async {
@@ -82,10 +96,113 @@ class _TeacherGradesScreenState extends State<TeacherGradesScreen> {
     });
     try {
       final rows = await widget.apiClient.sectionGrades(sectionId);
-      if (mounted) setState(() { _grades = rows.cast<Map<String, dynamic>>(); _loadingGrades = false; });
+      if (mounted) {
+        setState(() {
+          _grades = rows.cast<Map<String, dynamic>>();
+          _loadingGrades = false;
+        });
+        _initQuickControllers();
+      }
     } catch (e) {
       if (mounted) setState(() { _loadingGrades = false; });
     }
+  }
+
+  /// Khởi tạo controllers cho nhập nhanh
+  void _initQuickControllers() {
+    for (final c in _quickFinalCtrl.values) c.dispose();
+    for (final c in _quickProcessCtrl.values) c.dispose();
+    for (final c in _quickMidtermCtrl.values) c.dispose();
+    _quickFinalCtrl.clear();
+    _quickProcessCtrl.clear();
+    _quickMidtermCtrl.clear();
+    for (final g in _grades) {
+      final ssId = int.tryParse('${g['student_subject_id']}') ?? 0;
+      if (ssId == 0) continue;
+      _quickFinalCtrl[ssId]   = TextEditingController(text: '${g['final_score'] ?? ''}');
+      _quickProcessCtrl[ssId] = TextEditingController(text: '${g['process_score'] ?? ''}');
+      _quickMidtermCtrl[ssId] = TextEditingController(text: '${g['midterm_score'] ?? ''}');
+    }
+  }
+
+  /// Lưu điểm hàng loạt — chỉ gửi những SV có thay đổi
+  Future<void> _saveBatchGrades() async {
+    final batch = <Map<String, dynamic>>[];
+    for (final g in _grades) {
+      final ssId = int.tryParse('${g['student_subject_id']}') ?? 0;
+      if (ssId == 0) continue;
+      final process = double.tryParse(_quickProcessCtrl[ssId]?.text ?? '');
+      final midterm = double.tryParse(_quickMidtermCtrl[ssId]?.text ?? '');
+      final finalScore = double.tryParse(_quickFinalCtrl[ssId]?.text ?? '');
+      if (process == null && midterm == null && finalScore == null) continue;
+      batch.add({
+        'student_subject_id': ssId,
+        if (process != null) 'process_score': process,
+        if (midterm != null) 'midterm_score': midterm,
+        if (finalScore != null) 'final_score': finalScore,
+      });
+    }
+
+    if (batch.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        content: Text('Chưa có điểm nào được nhập.'),
+        behavior: SnackBarBehavior.floating,
+      ));
+      return;
+    }
+
+    setState(() => _savingBatch = true);
+    try {
+      final result = await widget.apiClient.saveGradeBatch(batch);
+      final saved = result['saved'] ?? batch.length;
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Row(children: [
+            const Icon(Icons.check_circle, color: Colors.white, size: 18),
+            const SizedBox(width: 8),
+            Text('Đã lưu điểm cho $saved sinh viên'),
+          ]),
+          backgroundColor: Colors.green.shade700,
+          behavior: SnackBarBehavior.floating,
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+        ));
+        // Reload
+        final rows = await widget.apiClient.sectionGrades(_selectedSectionId!);
+        if (mounted) {
+          setState(() { _grades = rows.cast<Map<String, dynamic>>(); });
+          _initQuickControllers();
+        }
+      }
+    } on ApiException catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text(e.message), backgroundColor: Colors.red.shade700,
+        behavior: SnackBarBehavior.floating,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      ));
+    } finally {
+      if (mounted) setState(() => _savingBatch = false);
+    }
+  }
+
+  /// Mở bottom sheet nhập nhanh hàng loạt
+  void _showQuickInputSheet() {
+    showModalBottomSheet(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (_) => _QuickInputSheet(
+        grades: _grades,
+        finalCtrl: _quickFinalCtrl,
+        processCtrl: _quickProcessCtrl,
+        midtermCtrl: _quickMidtermCtrl,
+        onSave: () {
+          Navigator.pop(context);
+          _saveBatchGrades();
+        },
+        calcLetter: _calcLetter,
+        letterColor: _letterColor,
+      ),
+    );
   }
 
   Future<void> _saveGrade(Map<String, dynamic> gradeRow) async {
@@ -272,7 +389,15 @@ class _TeacherGradesScreenState extends State<TeacherGradesScreen> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('Nhập điểm'),
-        actions: [IconButton(icon: const Icon(Icons.refresh), onPressed: _loadCourses)],
+        actions: [
+          if (_grades.isNotEmpty && _selectedSectionId != null)
+            TextButton.icon(
+              icon: const Icon(Icons.flash_on_rounded, size: 18, color: Colors.white),
+              label: const Text('Nhập nhanh', style: TextStyle(color: Colors.white, fontSize: 13)),
+              onPressed: _showQuickInputSheet,
+            ),
+          IconButton(icon: const Icon(Icons.refresh), onPressed: _loadCourses),
+        ],
       ),
       body: _loadingCourses
           ? const Center(child: CircularProgressIndicator())
@@ -444,11 +569,17 @@ class _TeacherGradesScreenState extends State<TeacherGradesScreen> {
                 child: Text(_selectedSectionName ?? '',
                   style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
               ),
-              _MiniStat('${_grades.length}', 'SV', Colors.blue),
-              const SizedBox(width: 12),
-              _MiniStat('$graded', 'Có điểm', Colors.orange),
-              const SizedBox(width: 12),
-              _MiniStat('$passed', 'Đạt', Colors.green),
+              if (_savingBatch) ...[
+                const SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 2)),
+                const SizedBox(width: 8),
+                Text('Đang lưu...', style: TextStyle(fontSize: 12, color: Colors.green.shade700)),
+              ] else ...[
+                _MiniStat('${_grades.length}', 'SV', Colors.blue),
+                const SizedBox(width: 12),
+                _MiniStat('$graded', 'Có điểm', Colors.orange),
+                const SizedBox(width: 12),
+                _MiniStat('$passed', 'Đạt', Colors.green),
+              ],
             ],
           ),
         ),
@@ -460,10 +591,10 @@ class _TeacherGradesScreenState extends State<TeacherGradesScreen> {
             children: [
               const SizedBox(width: 36),
               const Expanded(child: Text('Sinh viên', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.grey))),
-              SizedBox(width: 36, child: Text('QT', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
-              SizedBox(width: 36, child: Text('GK', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
-              SizedBox(width: 36, child: Text('CK', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
-              SizedBox(width: 44, child: Text('Tổng', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
+              SizedBox(width: 32, child: Text('QT', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
+              SizedBox(width: 32, child: Text('GK', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
+              SizedBox(width: 32, child: Text('CK', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
+              SizedBox(width: 40, child: Text('Tổng', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
               const SizedBox(width: 32),
             ],
           ),
@@ -501,14 +632,14 @@ class _TeacherGradesScreenState extends State<TeacherGradesScreen> {
                         ],
                       ),
                     ),
-                    SizedBox(width: 36, child: Text('${g['process_score'] ?? '-'}',
+                    SizedBox(width: 32, child: Text('${g['process_score'] ?? '-'}',
                       style: const TextStyle(fontSize: 12), textAlign: TextAlign.center)),
-                    SizedBox(width: 36, child: Text('${g['midterm_score'] ?? '-'}',
+                    SizedBox(width: 32, child: Text('${g['midterm_score'] ?? '-'}',
                       style: const TextStyle(fontSize: 12), textAlign: TextAlign.center)),
-                    SizedBox(width: 36, child: Text('${g['final_score'] ?? '-'}',
+                    SizedBox(width: 32, child: Text('${g['final_score'] ?? '-'}',
                       style: const TextStyle(fontSize: 12), textAlign: TextAlign.center)),
                     SizedBox(
-                      width: 44,
+                      width: 40,
                       child: Column(
                         children: [
                           Text(
@@ -558,6 +689,213 @@ class _MiniStat extends StatelessWidget {
         Text(value, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: color)),
         Text(label, style: const TextStyle(fontSize: 10, color: Colors.grey)),
       ],
+    );
+  }
+}
+
+// ── Quick Input Bottom Sheet ──────────────────────────────────────────────────
+class _QuickInputSheet extends StatefulWidget {
+  const _QuickInputSheet({
+    required this.grades,
+    required this.finalCtrl,
+    required this.processCtrl,
+    required this.midtermCtrl,
+    required this.onSave,
+    required this.calcLetter,
+    required this.letterColor,
+  });
+  final List<Map<String, dynamic>> grades;
+  final Map<int, TextEditingController> finalCtrl;
+  final Map<int, TextEditingController> processCtrl;
+  final Map<int, TextEditingController> midtermCtrl;
+  final VoidCallback onSave;
+  final String Function(double) calcLetter;
+  final Color Function(String) letterColor;
+
+  @override
+  State<_QuickInputSheet> createState() => _QuickInputSheetState();
+}
+
+class _QuickInputSheetState extends State<_QuickInputSheet> {
+  // Chế độ nhập: 'final' | 'all'
+  String _mode = 'final';
+
+  @override
+  Widget build(BuildContext context) {
+    return DraggableScrollableSheet(
+      initialChildSize: 0.85,
+      minChildSize: 0.5,
+      maxChildSize: 0.95,
+      builder: (_, scrollCtrl) => Container(
+        decoration: const BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        child: Column(
+          children: [
+            // Handle
+            Container(
+              margin: const EdgeInsets.only(top: 10),
+              width: 40, height: 4,
+              decoration: BoxDecoration(color: Colors.grey.shade300, borderRadius: BorderRadius.circular(2)),
+            ),
+            // Header
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+              child: Row(
+                children: [
+                  const Icon(Icons.flash_on_rounded, color: Color(0xFF2E7D32)),
+                  const SizedBox(width: 8),
+                  const Expanded(child: Text('Nhập điểm nhanh',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold))),
+                  // Toggle mode
+                  SegmentedButton<String>(
+                    segments: const [
+                      ButtonSegment(value: 'final', label: Text('Chỉ CK', style: TextStyle(fontSize: 11))),
+                      ButtonSegment(value: 'all', label: Text('Đầy đủ', style: TextStyle(fontSize: 11))),
+                    ],
+                    selected: {_mode},
+                    onSelectionChanged: (s) => setState(() => _mode = s.first),
+                    style: ButtonStyle(
+                      visualDensity: VisualDensity.compact,
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            // Column headers
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+              color: Colors.grey.shade100,
+              child: Row(children: [
+                const Expanded(child: Text('Sinh viên', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: Colors.grey))),
+                if (_mode == 'all') ...[
+                  SizedBox(width: 60, child: Text('QT', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
+                  SizedBox(width: 60, child: Text('GK', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
+                ],
+                SizedBox(width: 70, child: Text('CK *', style: TextStyle(fontSize: 10, color: Colors.grey.shade500, fontWeight: FontWeight.bold), textAlign: TextAlign.center)),
+                SizedBox(width: 44, child: Text('Tổng', style: TextStyle(fontSize: 10, color: Colors.grey.shade500), textAlign: TextAlign.center)),
+              ]),
+            ),
+            // List
+            Expanded(
+              child: ListView.separated(
+                controller: scrollCtrl,
+                itemCount: widget.grades.length,
+                separatorBuilder: (_, __) => Divider(height: 1, color: Colors.grey.shade100),
+                itemBuilder: (context, i) {
+                  final g = widget.grades[i];
+                  final ssId = int.tryParse('${g['student_subject_id']}') ?? 0;
+                  final fCtrl = widget.finalCtrl[ssId];
+                  final pCtrl = widget.processCtrl[ssId];
+                  final mCtrl = widget.midtermCtrl[ssId];
+                  if (fCtrl == null) return const SizedBox.shrink();
+
+                  return StatefulBuilder(builder: (ctx, setRow) {
+                    final p = double.tryParse(pCtrl?.text ?? '');
+                    final m = double.tryParse(mCtrl?.text ?? '');
+                    final f = double.tryParse(fCtrl.text);
+                    final total = (p != null && m != null && f != null)
+                        ? p * 0.2 + m * 0.3 + f * 0.5 : null;
+                    final letter = total != null ? widget.calcLetter(total) : '';
+
+                    return Container(
+                      color: i.isEven ? Colors.white : Colors.grey.shade50,
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+                      child: Row(children: [
+                        Expanded(child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text('${g['full_name'] ?? ''}',
+                              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                              maxLines: 1, overflow: TextOverflow.ellipsis),
+                            Text('${g['student_code'] ?? ''}',
+                              style: TextStyle(fontSize: 10, color: Colors.grey.shade500)),
+                          ],
+                        )),
+                        if (_mode == 'all') ...[
+                          SizedBox(width: 60, child: _ScoreField(ctrl: pCtrl!, onChanged: () => setRow(() {}))),
+                          const SizedBox(width: 4),
+                          SizedBox(width: 60, child: _ScoreField(ctrl: mCtrl!, onChanged: () => setRow(() {}))),
+                          const SizedBox(width: 4),
+                        ],
+                        SizedBox(width: 70, child: _ScoreField(ctrl: fCtrl, onChanged: () => setRow(() {}), highlight: true)),
+                        SizedBox(
+                          width: 44,
+                          child: total != null
+                              ? Column(children: [
+                                  Text(total.toStringAsFixed(1),
+                                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold,
+                                      color: total >= 5 ? Colors.green.shade700 : Colors.red.shade700),
+                                    textAlign: TextAlign.center),
+                                  Text(letter,
+                                    style: TextStyle(fontSize: 9, color: widget.letterColor(letter), fontWeight: FontWeight.bold),
+                                    textAlign: TextAlign.center),
+                                ])
+                              : Text('--', style: TextStyle(color: Colors.grey.shade400, fontSize: 12), textAlign: TextAlign.center),
+                        ),
+                      ]),
+                    );
+                  });
+                },
+              ),
+            ),
+            // Save button
+            SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+                child: FilledButton.icon(
+                  icon: const Icon(Icons.save_rounded),
+                  label: Text('Lưu điểm cho ${widget.grades.length} sinh viên'),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(double.infinity, 50),
+                    backgroundColor: const Color(0xFF2E7D32),
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                  ),
+                  onPressed: widget.onSave,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ScoreField extends StatelessWidget {
+  const _ScoreField({required this.ctrl, required this.onChanged, this.highlight = false});
+  final TextEditingController ctrl;
+  final VoidCallback onChanged;
+  final bool highlight;
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: ctrl,
+      textAlign: TextAlign.center,
+      keyboardType: const TextInputType.numberWithOptions(decimal: true),
+      style: TextStyle(
+        fontSize: 13,
+        fontWeight: highlight ? FontWeight.bold : FontWeight.normal,
+        color: highlight ? const Color(0xFF1565C0) : null,
+      ),
+      decoration: InputDecoration(
+        isDense: true,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 4, vertical: 8),
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(8),
+          borderSide: BorderSide(color: highlight ? const Color(0xFF1565C0) : Colors.grey.shade300),
+        ),
+        focusedBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(8),
+          borderSide: BorderSide(color: highlight ? const Color(0xFF1565C0) : Colors.green, width: 2),
+        ),
+        filled: highlight,
+        fillColor: highlight ? const Color(0xFF1565C0).withOpacity(0.05) : null,
+      ),
+      onChanged: (_) => onChanged(),
     );
   }
 }
